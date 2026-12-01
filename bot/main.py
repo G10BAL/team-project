@@ -1,58 +1,45 @@
+"""Resonance Discord bot entry point."""
+
 import os
 
 import discord
 from discord.ext import commands
 from dotenv import load_dotenv
 
+from bot.music import register_music_commands
 
-# Load environment variables
 load_dotenv()
+TOKEN = os.getenv("DISCORD_TOKEN")
+GUILD_ID = os.getenv("DISCORD_GUILD_ID")
 
-token = os.getenv("DISCORD_TOKEN")
-guild_id = os.getenv("DISCORD_GUILD_ID")
-
-if not token:
-    raise RuntimeError("DISCORD_TOKEN is not set")
-
-if not guild_id:
-    raise RuntimeError("DISCORD_GUILD_ID is not set")
+if not TOKEN:
+    raise RuntimeError("DISCORD_TOKEN is missing from .env")
+if not GUILD_ID or not GUILD_ID.isdecimal():
+    raise RuntimeError("DISCORD_GUILD_ID must contain the numeric server ID")
 
 
-# Configure the bot
 class ResonanceBot(commands.Bot):
-
-    async def setup_hook(self):
-        guild = discord.Object(id=int(guild_id))
-
+    async def setup_hook(self) -> None:
+        guild = discord.Object(id=int(GUILD_ID))
         self.tree.copy_global_to(guild=guild)
-        await self.tree.sync(guild=guild)
-
-        print("Slash commands synchronized")
-
-
-intents = discord.Intents.default()
-
-bot = ResonanceBot(
-    command_prefix="!",
-    intents=intents
-)
+        synced = await self.tree.sync(guild=guild)
+        print(f"[BOT] Synchronized {len(synced)} slash commands")
 
 
-# Handle bot startup
+bot = ResonanceBot(command_prefix="!", intents=discord.Intents.default())
+
+
 @bot.event
-async def on_ready():
-    print(f"Logged in as {bot.user}")
+async def on_ready() -> None:
+    print(f"[BOT] Logged in as {bot.user}")
 
 
-# Register the ping command
-@bot.tree.command(
-    name="ping",
-    description="Check if the bot is online"
-)
-async def ping(interaction: discord.Interaction):
+@bot.tree.command(name="ping", description="Check if the bot is online")
+async def ping(interaction: discord.Interaction) -> None:
     await interaction.response.send_message("Pong!")
 
 
-# Start the bot
+register_music_commands(bot)
+
 if __name__ == "__main__":
-    bot.run(token)
+    bot.run(TOKEN)

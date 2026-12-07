@@ -763,3 +763,81 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Nothing is playing", result.followup.send.call_args.args[0])
         self.assertEqual((await self.repository.snapshot()).interactions, ())
         self.assertFalse(player.active)
+
+    async def test_numeric_search_exact_match_and_autocomplete_regression(self):
+        for i in range(1, 5):
+            (self.root / f"{i}.mp3").touch()
+        for query in ("3", "3.mp3", "3.MP3"):
+            response = await self.command("search", query=query)
+            text = response.followup.send.call_args.args[0]
+            self.assertIn("- 3.mp3", text)
+            self.assertNotIn("- 1.mp3", text)
+            self.assertNotIn("- song", text)
+        response = await self.command("search", query="mp3")
+        self.assertIn("- 1.mp3", response.followup.send.call_args.args[0])
+        self.assertIn("- song0.mp3", response.followup.send.call_args.args[0])
+        response = await self.command("search", query="nonexistent")
+        self.assertEqual(response.followup.send.call_args.args[0], "No available tracks match.")
+        autocomplete = self.bot.tree.get_command("play")._params["track"].autocomplete
+        self.assertEqual([choice.value for choice in await autocomplete(self.interaction(), "3")], ["3.mp3"])
+
+    def test_algorithm_choices_are_optional_and_default_to_popularity(self):
+        expected = {"popularity": "Popularity", "content_based": "Content-Based",
+                    "collaborative": "Collaborative Filtering", "hybrid": "Hybrid"}
+        for name in ("recommend", "playrecommended"):
+            parameter = next(p for p in self.bot.tree.get_command(name).parameters if p.name == "algorithm")
+            self.assertFalse(parameter.required)
+            self.assertEqual(parameter.default, "popularity")
+            self.assertEqual({choice.value: choice.name for choice in parameter.choices}, expected)
+
+    async def test_all_algorithm_previews_show_requested_actual_and_fallback(self):
+        from bot.recommendation_provider import ALGORITHM_LABELS
+        path = self.root / "song4.mp3"
+        await self.repository.save_rating(500, Track(path.name, path, path.stem), 5)
+        for algorithm, label in ALGORITHM_LABELS.items():
+            result = await self.command("recommend", algorithm=algorithm)
+            text = result.followup.send.call_args.args[0]
+            self.assertIn(f"Requested algorithm: {label}", text)
+            self.assertIn("[popularity] song4.mp3", text)
+            if algorithm != "popularity":
+                self.assertIn("evidence" if algorithm in ("collaborative", "hybrid") else "metadata", text)
+        self.assertEqual(self.created, [])
+
+    async def test_selected_algorithm_is_session_configuration_and_cold_start_is_truthful(self):
+        for algorithm in ("popularity", "content_based", "collaborative", "hybrid"):
+            await self.command("playrecommended", algorithm=algorithm)
+            player = self.created[-1]
+            await eventually(player.voice.is_playing)
+            self.assertEqual(player.provider.algorithm, algorithm)
+            self.assertEqual(player.current.requested_algorithm, algorithm)
+            self.assertEqual(player.current.algorithm, "random")
+            self.assertTrue(player.current.fallback_reason)
+            sent = player.text_channel.send.call_args.args[0]
+            self.assertIn(f"Requested: {algorithm}; actual: random", sent)
+            self.assertIn("Fallback:", sent)
+            await self.command("stop")
+
+    async def test_active_algorithm_change_requires_stop_and_manual_queue_preserves_choice(self):
+        await self.command("playrecommended", algorithm="content_based")
+        player = self.created[-1]
+        await eventually(player.voice.is_playing)
+        task, provider, before = player.task, player.provider, player.queue.snapshot()
+        response = await self.command("playrecommended", algorithm="hybrid")
+        self.assertIn("Use /stop", response.followup.send.call_args.args[0])
+        self.assertIs(player.task, task)
+        self.assertIs(player.provider, provider)
+        self.assertEqual(player.queue.snapshot(), before)
+        await self.command("play", track=player.current.track_id)
+        self.assertEqual(player.provider.algorithm, "content_based")
+        response = await self.command("queue")
+        self.assertIn("Requested algorithm: Content-Based", response.response.send_message.call_args.args[0])
+        await self.command("clearqueue")
+        await self.command("playrecommended", algorithm="content_based")
+        self.assertIs(player.provider, provider)
+        self.assertIs(player.task, task)
+
+    async def test_invalid_algorithm_is_rejected_without_state_changes(self):
+        for name in ("recommend", "playrecommended"):
+            response = await self.command(name, algorithm="unknown")
+            self.assertIn("Unknown recommendation algorithm", response.followup.send.call_args.args[0])
+        self.assertEqual(self.created, [])

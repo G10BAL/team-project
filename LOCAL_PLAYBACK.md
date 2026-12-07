@@ -2,7 +2,7 @@
 
 Local playback now uses the per-guild FIFO queue and injectable provider described
 in [QUEUE_PLAYBACK.md](QUEUE_PLAYBACK.md). Music selection remains local/manual or random;
-The integration branch adds popularity recommendations backed by temporary memory;
+The integration branch adds all four original recommendation models backed by temporary memory;
 ratings, skips and history reset on restart. SQLite persistence is still pending.
 
 ## Requirements
@@ -24,8 +24,8 @@ play but the user heard silence. Do not silently upgrade these dependencies.
 - `/play <track>`: enqueue a local file with manual priority; queued/current tracks can be repeated.
 - `/search <query>`: list matching local paths.
 - `/remove <position>`: remove only that upcoming occurrence, preserving other repetitions.
-- `/playrecommended`: start/re-enable popularity selection with filtered random cold start.
-- `/recommend`: preview up to three recommendations without changing the queue.
+- `/playrecommended [algorithm]`: start/re-enable a selected model with explicit fallback reporting.
+- `/recommend [algorithm]`: preview requested/actual models and up to three results without changing the queue.
 - `/rate <score>`: owner rates the current track 1–5; data is lost on restart.
 - `/playrandom`: join the requester's voice channel and start local shuffle playback.
 - `/queue [page]`: inspect sources, global positions, counts, owner and autoplay.
@@ -54,7 +54,7 @@ current and all queued track IDs even when manual IDs repeat.
 ## Current limitations
 
 - No SQLite/SQLCipher or persistent history; recommendation feedback is temporary.
-- Active random/recommendation mode changes require `/stop`.
+- Active random/recommendation mode or selected-model changes require `/stop`.
 - Local titles are file stems; queue IDs are relative POSIX paths.
 - Queue/player state is in memory and does not survive process restart.
 - Slash commands are synced to the configured test guild only.
@@ -63,3 +63,13 @@ current and all queued track IDs even when manual IDs repeat.
   automated tests do not establish audible delivery or live multi-server behavior.
 - The new memory-backed recommendation commands have not been tested live. Use the
   recommendation checklist in QUEUE_PLAYBACK.md before the demonstration.
+
+Both recommendation commands offer Popularity (default), Content-Based,
+Collaborative Filtering and Hybrid. Content metadata is read from real embedded
+audio tags through Mutagen. Missing evidence falls back explicitly; all feedback
+remains temporary. See the fallback rules in README.md and QUEUE_PLAYBACK.md.
+
+Search/autocomplete return only exact title/filename/relative-path matches when
+available, otherwise relevant partial matches. `3` and `3.mp3` select 3.mp3; `mp3`
+lists MP3 files. Identical titles in different folders require a precise `/play`
+selection. A fragment of a file extension does not create unrelated title matches.

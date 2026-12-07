@@ -17,6 +17,8 @@ class Track:
     algorithm: str | None = None
     recommendation_list_id: int | None = None
     source: TrackSource = "random"
+    requested_algorithm: str | None = None
+    fallback_reason: str | None = None
 
 
 class MusicQueue:

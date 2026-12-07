@@ -50,7 +50,8 @@ class LocalSearchTests(unittest.IsolatedAsyncioTestCase):
         self.create("Кино/Звезда.flac")
         self.create("ignored.txt")
         matches = await self.search.search("song", limit=2)
-        self.assertEqual([t.track_id for t in matches], ["z/song.mp3", "a/song remix.mp3"])
+        self.assertEqual([t.track_id for t in matches], ["z/song.mp3"])
+        self.assertEqual(len(await self.search.search("mp3")), 3)
         self.assertEqual((await self.search.resolve("звезда")).track_id, "Кино/Звезда.flac")
         self.assertEqual(await self.search.search("unknown"), [])
         self.assertEqual(await self.search.search("song", 0), [])
@@ -110,3 +111,28 @@ class LocalSearchTests(unittest.IsolatedAsyncioTestCase):
         with patch("bot.local_search.find_tracks", side_effect=PermissionError("unavailable")):
             with self.assertRaises(PermissionError):
                 await self.search.search("", fresh=True)
+
+    async def test_numeric_exact_match_does_not_match_every_mp3_suffix(self):
+        for i in range(1, 5):
+            self.create(f"{i}.mp3")
+        for query in ("3", "3.mp3", "3.MP3", " 3 "):
+            with self.subTest(query=query):
+                self.assertEqual([t.track_id for t in await self.search.search(query)], ["3.mp3"])
+        self.assertEqual(len(await self.search.search("mp3")), 4)
+        self.assertEqual(await self.search.search("nonexistent"), [])
+
+    async def test_exact_titles_in_multiple_folders_exclude_partial_titles(self):
+        for name in ("rock/Song.mp3", "jazz/song.FLAC", "Song remix.mp3"):
+            self.create(name)
+        result = await self.search.search("SONG")
+        self.assertEqual({t.track_id for t in result}, {"rock/Song.mp3", "jazz/song.FLAC"})
+        self.assertEqual([t.track_id for t in await self.search.search("ROCK/SONG.MP3")], ["rock/Song.mp3"])
+        with self.assertRaises(AmbiguousTrack):
+            await self.search.resolve("song")
+        self.assertEqual(len(await self.search.search("ong")), 3)
+
+    async def test_partial_numeric_search_ignores_extension_fragments_without_exact_match(self):
+        for name in ("1.mp3", "13.mp3", "4.mp3"):
+            self.create(name)
+        self.assertEqual([t.track_id for t in await self.search.search("3")], ["13.mp3"])
+        self.assertEqual(len(await self.search.search("mp3")), 3)

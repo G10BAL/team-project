@@ -1,7 +1,7 @@
 # Per-guild queue and provider integration
 
-The December 8 demonstration uses local music and the existing popularity ML model
-without SQLite. Each guild has one `MusicPlayer`, one in-memory `MusicQueue`, its
+The December 8 demonstration uses local music and all four original recommendation
+models without a SQLite backend. Each guild has one `MusicPlayer`, one in-memory `MusicQueue`, its
 own random/recommendation provider and a command lock. A single async repository
 holds the catalogue, explicit ratings, skip counts and event history for the app.
 **All repository data and queue state are lost when the application restarts.** `library.py`, the entry point's test-guild deployment and
@@ -15,9 +15,9 @@ dependency pins are preserved. Slash commands are still synced only to `DISCORD_
 | `/play <track>` | Add/promote a local track to the manual FIFO; start a manual session if idle |
 | `/search <query>` | List up to 10 available local matches without joining voice |
 | `/playrandom` | Start/re-enable independent local random playback |
-| `/playrecommended` | Start/re-enable the recommendation provider |
+| `/playrecommended [algorithm]` | Start/re-enable the selected recommendation provider |
 | `/rate <score>` | Owner rates current track 1–5 in temporary storage |
-| `/recommend` | Show up to 3 personal results, actual algorithm and explanation without changing the queue |
+| `/recommend [algorithm]` | Show up to 3 personal results, requested/actual algorithm and fallback explanation without changing the queue |
 | `/queue [page]` | Show sources, global positions, owner, counts and autoplay; 10 entries per page |
 | `/remove <position>` | Remove an upcoming entry using its current global position |
 | `/clearqueue` | Clear upcoming tracks and disable autoplay; keep the current track |
@@ -43,6 +43,13 @@ path takes precedence; duplicate titles and other ambiguous input show candidate
 paths and require the user to select one. Paths outside the discovered library
 cannot be opened through a query. Missing/unreadable tracks are rejected.
 
+Search and autocomplete restrict results to exact case-insensitive title, filename
+or relative-path matches when any exist. Otherwise they use partial titles/relative
+stems or an explicit extension. A digit inside an extension is not a partial title:
+with 1.mp3 through 4.mp3, `3` and `3.mp3` return only 3.mp3, `mp3` returns all four,
+and `nonexistent` returns no matches. Equal titles in different folders retain
+separate relative paths.
+
 Autocomplete returns at most 25 choices with a two-second response budget and a
 shared five-second discovery cache. Discovery runs off the event loop. `/search`
 and `/play` refresh that catalogue; `/play` also checks the file after voice
@@ -54,7 +61,8 @@ An idle `/play` starts a manual-only session with autoplay off. In an existing
 session it preserves the current autoplay setting and never interrupts current
 audio. A new manual session has random mode configured and autoplay off;
 `/playrandom` can enable that mode. Switching between active random and recommendation
-modes requires `/stop`, including when autoplay is disabled. A manual addition
+modes or changing the selected recommendation model requires `/stop`, including
+when autoplay is disabled. A manual addition
 preserves the current mode and provider. A track
 already waiting as random/recommendation is promoted to the end of the manual
 FIFO, retaining its database/recommendation metadata. Every later manual request
@@ -125,6 +133,8 @@ class Track:
     algorithm: str | None = None
     recommendation_list_id: int | None = None
     source: Literal["manual", "random", "recommendation"] = "random"
+    requested_algorithm: str | None = None
+    fallback_reason: str | None = None
 
 class TrackProvider(Protocol):
     async def get_tracks(self, discord_user_id: int, limit: int,
@@ -140,8 +150,10 @@ cancellation and keep requests bounded. Cancelling an await does not kill its
 underlying disk/model thread; obsolete results must have no playback side effects.
 `source` describes how a track entered playback, independently of `algorithm`.
 The local provider sets `source='random', algorithm='random'`, with DB fields unset.
-`RecommendationTrackProvider` sets `source='recommendation'` and `algorithm='popularity'`
-for ranked results, or honest random labels on cold start. Future providers must
+`RecommendationTrackProvider` sets `source='recommendation'` and the model's actual
+`algorithm` for ranked results, or honest random labels on cold start. Its optional
+`requested_algorithm` and `fallback_reason` fields preserve the user's selection
+and the reason for any fallback, separately from the actual result. Future providers must
 also preserve the actual algorithm; all automatic sources share the three-track quota.
 Automatic provider batches cannot inject manual entries. Manual promotion changes
 only `source`, preserving integer IDs and algorithm/list metadata. None of these
@@ -246,9 +258,15 @@ multi-server voice behavior separately when multi-server registration is added.
 `RecommendationTrackProvider` in `bot/recommendation_provider.py` implements the
 unchanged TrackProvider method. It refreshes the real file catalogue, maps Discord
 IDs to internal numeric users and relative queue IDs to internal numeric tracks,
-and fits/recommends using G10BAL's unmodified `PopularityRecommender`. Catalogue
-metadata contains only actual file stems/paths and availability; genre/artist/tags
-are not fabricated. Missing/unreadable tracks remain in the repository as unavailable
+and fits/recommends using G10BAL's unmodified `PopularityRecommender`,
+`ContentBasedRecommender`, `CollaborativeRecommender` or `HybridRecommender`.
+`algorithm` is optional in `/recommend` and `/playrecommended`; Discord choices are
+Popularity (default), Content-Based, Collaborative Filtering and Hybrid.
+
+Catalogue titles remain file stems. Artist, genre and tags come only from real
+embedded metadata read by Mutagen, with no inference from paths or fabricated
+values. Reads are off-loop, cached by file size/mtime and protected against
+overlapping late disk workers. Missing/corrupt tags supply no content evidence. Missing/unreadable tracks remain in the repository as unavailable
 so their IDs and prior feedback are retained if the files return.
 
 All scanning, file checks, fitting and ranking run off the event loop. Repository
@@ -260,11 +278,16 @@ when a refill commits. Existing queued tracks are not retroactively reranked aft
 a rating; the next refill uses current feedback. Manual requests remain explicit
 user choices even when automatic selection would reject that track.
 
-The existing model filters unavailable tracks, personal ratings 1/2 and personal
-skip_count >= 2. Positive scores count distinct users rating 4/5. When no eligible
-candidate has a positive count, random fallback samples from the **entire** eligible
-pool, never only the first three IDs. Fallback uses `algorithm='random', source='random'`;
-ranked popularity uses `algorithm='popularity', source='recommendation'`. Model
+All models filter unavailable tracks, personal ratings 1/2 and personal
+skip_count >= 2. Popularity counts distinct users rating 4/5. Empty Content-Based
+or Collaborative results fall back to the original Popularity model. Hybrid keeps
+its own original routing (combined, content-only, CF-only or popularity). A supported
+zero-valued CF prediction is still a CF result. Only a final popularity pool with
+no positive counts triggers random selection from the **entire** eligible pool,
+never only the first three IDs. This uses `algorithm='random', source='random'`;
+other results retain the model's actual algorithm and `source='recommendation'`.
+Previews and now-playing announcements show requested/actual algorithms and the
+fallback reason; `/queue` shows requested and per-track actual labels. Model
 errors are reported as errors rather than disguised as cold start. A small/empty
 pool yields fewer/zero results. `/recommend` never adds/reorders/removes queue entries.
 
@@ -282,20 +305,26 @@ The storage protocol is in `bot/repository.py`:
 
 | Method | Required behavior for SQLite/SQLCipher |
 | --- | --- |
-| `sync_catalogue(tracks)` | Upsert real relative IDs/paths/titles, keep stable internal IDs, mark absent files unavailable without deleting history |
+| `sync_catalogue(tracks, *, metadata=None)` | Upsert relative IDs/paths/titles and optional real AudioMetadata by relative ID; keep stable IDs and mark absent files unavailable without deleting history |
 | `get_or_create_user(discord_user_id)` | Map real Discord snowflake to a stable positive internal ID; store the snowflake losslessly (e.g. TEXT) |
 | `snapshot()` | Consistent `RepositorySnapshot(revision, tracks, interactions)` with immutable catalogue entries and one aggregate per internal user/track |
 | `revision()` | Monotonic version updated atomically with catalogue/feedback changes, so stale model results can be detected |
 | `save_rating(discord_user_id, track, score)` | Validate integer 1–5 and upsert the explicit score, preserving skip counts; do not generate default ratings |
 | `record_outcome(outcome)` | Idempotent transaction keyed by event_id; record every occurrence, count only skipped, preserve finished/stopped/error separately |
 
-Catalogue entries carry `internal_id`, a Track and `is_available`. Interaction rows
+Catalogue entries carry `internal_id`, a Track, `is_available` and immutable
+`AudioMetadata(artist, genre, tags)` with optional strings. Omitted metadata preserves
+existing values; an explicit scan with empty tags clears obsolete content evidence. Interaction rows
 carry internal `user_id`, internal `track_id`, nullable `score` and nonnegative
 `skip_count`. Unrated skipped tracks must be included. Database operations must not
 block asyncio; use parameterized SQL, transactions and foreign keys with agreed
 migrations. Persist outcome UUIDs for idempotency, explicitly handle stopped/error
 statuses and interrupted sessions, and keep encryption keys outside repository data.
-No SQLite, SQLCipher dependency, database file or schema change is included here.
+The initial SQL/schema diagram are imported unchanged as baseline assets, with a
+disposable in-memory SQL validation test. No SQLite/SQLCipher application backend,
+database file or schema migration is implemented. Its existing status and algorithm
+CHECK constraints require an agreed migration before this runtime can persist its
+outcomes and requested/actual model identifiers.
 `InMemoryRepository.outcomes()` is a test/debug history accessor, not a polling API.
 
 ### Manual recommendation checks
@@ -321,3 +350,13 @@ No SQLite, SQLCipher dependency, database file or schema change is included here
    one-file and fully filtered pools must show fewer/no results without fake data.
 8. Restart the application: ratings, skips and history reset, and cold-start random
    selection returns until new positive ratings are collected.
+
+9. Repeat `/recommend` with all four algorithm choices. Untagged files and sparse
+   feedback should show explicit fallbacks rather than invented metadata. With
+   tagged similar tracks and a positive owner rating, Content-Based should use real
+   content evidence. Collaborative needs overlapping ratings from real accounts;
+   Hybrid should report its actual model or fallback route. Do not seed fake users.
+10. Start `/playrecommended` with each algorithm after `/stop`; confirm the requested
+    label and per-track actual/fallback announcements. During an active session,
+    changing the algorithm must request `/stop`. Manual repeats, ownership,
+    exclusions and clear/re-enable behavior must remain intact.

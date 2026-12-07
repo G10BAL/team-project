@@ -57,7 +57,15 @@ class LocalTrackSearch:
     @staticmethod
     def _matches(tracks: tuple[Track, ...], query: str) -> list[Track]:
         query = query.strip().casefold()
-        matches = [t for t in tracks if query in t.track_id.casefold() or query in t.title.casefold()]
+        exact = [t for t in tracks if query in (
+            t.track_id.casefold(), t.path.name.casefold(), t.title.casefold())]
+        # A substring such as "3" also matches every .mp3 suffix. Exact matches
+        # must restrict the result set, rather than only sorting ahead of those.
+        matches = exact or [t for t in tracks if (
+            query in t.title.casefold() or query in t.track_id.rsplit(".", 1)[0].casefold()
+            or query == t.path.suffix.lstrip(".").casefold()
+            or ("." in query and query in t.track_id.casefold())
+        )]
 
         def rank(track):
             names = (track.track_id.casefold(), track.path.name.casefold(), track.title.casefold())

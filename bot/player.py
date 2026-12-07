@@ -288,7 +288,12 @@ class MusicPlayer:
             self.voice.play(source, after=after)
             handed_to_voice = True
             name = discord.utils.escape_markdown(track.title)[:200]
-            await self._announce(f"🎵 Now playing: **{name}**")
+            details = ""
+            if track.requested_algorithm:
+                details = f" Requested: {track.requested_algorithm}; actual: {track.algorithm}."
+                if track.fallback_reason:
+                    details += f" Fallback: {track.fallback_reason[:220]}"
+            await self._announce(f"🎵 Now playing: **{name}**{details}")
             while not finished.done():
                 if not self.voice.is_connected():
                     self._interruption = "stopped"

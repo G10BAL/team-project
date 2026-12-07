@@ -12,10 +12,11 @@ from bot.library import find_tracks, music_directory
 from bot.local_search import AmbiguousTrack, LocalTrackSearch, readable_file, selection_value
 from bot.player import MusicPlayer
 from bot.queue import Track
-from bot.recommendation_provider import RecommendationTrackProvider
+from bot.recommendation_provider import ALGORITHM_LABELS, RecommendationTrackProvider
 from bot.repository import DataRepository, InMemoryRepository
 
 LOG = logging.getLogger(__name__)
+ALGORITHM_CHOICES = [app_commands.Choice(name=label, value=key) for key, label in ALGORITHM_LABELS.items()]
 
 
 def track_label(track: Track, limit: int = 120) -> str:
@@ -74,8 +75,12 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
     async def start_or_enqueue(interaction: discord.Interaction,
                                requested: Track | None = None,
                                expected_epoch: int | None = None,
-                               requested_mode: str = "random") -> None:
+                               requested_mode: str = "random",
+                               requested_algorithm: str = "popularity") -> None:
         async with guild_lock(interaction.guild.id):
+            if requested_mode == "recommendation" and requested_algorithm not in ALGORITHM_LABELS:
+                await interaction.followup.send("Unknown recommendation algorithm.", ephemeral=True)
+                return
             if expected_epoch is not None and expected_epoch != queue_epochs.get(interaction.guild.id, 0):
                 await interaction.followup.send(
                     "The session was cleared or stopped during search. Use /play again.", ephemeral=True)
@@ -108,7 +113,10 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                 await interaction.followup.send("FFmpeg is missing on the bot host.", ephemeral=True)
                 return
             if requested is None and previous and previous.running:
-                if previous.mode != requested_mode:
+                if previous.mode != requested_mode or (
+                    requested_mode == "recommendation"
+                    and getattr(previous.provider, "algorithm", "popularity") != requested_algorithm
+                ):
                     await interaction.followup.send(
                         f"Current mode: {previous.mode}. Use /stop before changing playback mode.", ephemeral=True)
                     return
@@ -152,7 +160,8 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
             player = previous if previous and previous.running else None
             new_session = player is None
             if new_session:
-                provider = RecommendationTrackProvider(repository) if requested_mode == "recommendation" else None
+                provider = (RecommendationTrackProvider(repository, algorithm=requested_algorithm)
+                            if requested_mode == "recommendation" else None)
                 player = MusicPlayer(voice, interaction.channel, interaction.user.id, provider,
                                      on_outcome=repository.record_outcome, mode=requested_mode)
             if requested is not None:
@@ -171,7 +180,10 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                     allowed_mentions=discord.AllowedMentions.none())
             else:
                 await interaction.followup.send(
-                    f"▶️ {requested_mode.capitalize()} playback started. **{len(tracks)}** local tracks available.")
+                    f"▶️ {requested_mode.capitalize()} playback started. **{len(tracks)}** local tracks available."
+                    + (f" Requested algorithm: {ALGORITHM_LABELS[requested_algorithm]}; "
+                       "actual algorithm and fallback are reported with each track."
+                       if requested_mode == "recommendation" else ""))
 
     @bot.tree.command(name="playrandom", description="Start local shuffle playback or re-enable autoplay")
     @app_commands.guild_only()
@@ -182,14 +194,15 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
         await interaction.response.defer()
         await start_or_enqueue(interaction)
 
-    @bot.tree.command(name="playrecommended", description="Play personalized popularity recommendations")
+    @bot.tree.command(name="playrecommended", description="Play recommendations with a selected algorithm")
+    @app_commands.choices(algorithm=ALGORITHM_CHOICES)
     @app_commands.guild_only()
-    async def playrecommended(interaction: discord.Interaction) -> None:
+    async def playrecommended(interaction: discord.Interaction, algorithm: str = "popularity") -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("Use this command in a server.", ephemeral=True)
             return
         await interaction.response.defer()
-        await start_or_enqueue(interaction, requested_mode="recommendation")
+        await start_or_enqueue(interaction, requested_mode="recommendation", requested_algorithm=algorithm)
 
     @bot.tree.command(name="rate", description="Rate the current track from 1 to 5 (temporary storage)")
     @app_commands.guild_only()
@@ -222,8 +235,9 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.tree.command(name="recommend", description="Preview up to three recommendations without changing the queue")
+    @app_commands.choices(algorithm=ALGORITHM_CHOICES)
     @app_commands.guild_only()
-    async def recommend(interaction: discord.Interaction) -> None:
+    async def recommend(interaction: discord.Interaction, algorithm: str = "popularity") -> None:
         await interaction.response.defer(ephemeral=True)
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.followup.send("Use this command in a server.", ephemeral=True)
@@ -240,7 +254,10 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                 return
             exclusions = player.excluded_track_ids if player else set()
         try:
-            results = await RecommendationTrackProvider(repository).get_recommendations(
+            if algorithm not in ALGORITHM_LABELS:
+                await interaction.followup.send("Unknown recommendation algorithm.", ephemeral=True)
+                return
+            results = await RecommendationTrackProvider(repository, algorithm=algorithm).get_recommendations(
                 interaction.user.id, 3, exclusions)
         except Exception:
             LOG.exception("Recommendation lookup failed")
@@ -251,11 +268,11 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
             current = players.get(interaction.guild.id)
             blocked = current.excluded_track_ids if current else set()
             results = [result for result in results if result.track.track_id not in blocked]
-        lines = ["Recommendations (queue unchanged):"]
+        lines = ["Recommendations (queue unchanged):", f"Requested algorithm: {ALGORITHM_LABELS[algorithm]}"]
         lines.extend(f"{i}. [{result.track.algorithm}] {track_label(result.track)} — {result.explanation[:180]}"
                      for i, result in enumerate(results, 1))
         if not results:
-            lines.append("No eligible tracks are available after exclusions.")
+            lines.append("No eligible tracks are available after exclusions. Actual algorithm: none.")
         await interaction.followup.send(
             "\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
@@ -444,10 +461,15 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                  f"Upcoming: {player.queue.manual_count}/{player.queue.MANUAL_LIMIT} manual, "
                  f"{player.queue.automatic_count}/{player.queue.AUTOMATIC_LIMIT} automatic",
                  f"Page {page}/{pages} (10 tracks per page)"]
+        requested_algorithm = getattr(player.provider, "algorithm", None)
+        if requested_algorithm in ALGORITHM_LABELS:
+            lines.append(f"Requested algorithm: {ALGORITHM_LABELS[requested_algorithm]}")
         if player.current:
-            lines.append(f"Now playing [{player.current.source}]: {track_label(player.current)}")
+            actual = f" (actual: {player.current.algorithm})" if player.current.algorithm else ""
+            lines.append(f"Now playing [{player.current.source}]: {track_label(player.current)}{actual}")
         offset = (page - 1) * page_size
-        lines.extend(f"{i}. [{track.source}] {track_label(track)}"
+        lines.extend(f"{i}. [{track.source}] {track_label(track, 100)}"
+                     + (f" (actual: {track.algorithm})" if track.algorithm else "")
                      for i, track in enumerate(upcoming[offset:offset + page_size], offset + 1))
         if not upcoming:
             lines.append("No upcoming tracks.")

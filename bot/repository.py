@@ -1,9 +1,10 @@
 """Async data boundary and temporary app-wide storage; no persistence is provided."""
 
 import asyncio
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Protocol, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Mapping, Protocol, Sequence
 
+from bot.audio_metadata import AudioMetadata
 from bot.queue import Track
 
 if TYPE_CHECKING:
@@ -15,6 +16,7 @@ class CatalogueTrack:
     internal_id: int
     track: Track
     is_available: bool
+    metadata: AudioMetadata = field(default_factory=AudioMetadata)
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,8 @@ class RepositorySnapshot:
 class DataRepository(Protocol):
     """SQLite adapters must implement atomic writes and consistent snapshots."""
 
-    async def sync_catalogue(self, tracks: Sequence[Track]) -> None: ...
+    async def sync_catalogue(self, tracks: Sequence[Track], *,
+                             metadata: Mapping[str, AudioMetadata] | None = None) -> None: ...
     async def get_or_create_user(self, discord_user_id: int) -> int: ...
     async def snapshot(self) -> RepositorySnapshot: ...
     async def revision(self) -> int: ...
@@ -69,14 +72,18 @@ class InMemoryRepository:
             self._revision += 1
         return self._tracks[track.track_id]
 
-    async def sync_catalogue(self, tracks: Sequence[Track]) -> None:
+    async def sync_catalogue(self, tracks: Sequence[Track], *,
+                             metadata: Mapping[str, AudioMetadata] | None = None) -> None:
         available = {track.track_id: track for track in tracks}
         async with self._lock:
             for track in available.values():
                 self._track(track)
             for track_id, entry in tuple(self._tracks.items()):
                 updated = replace(entry, track=available.get(track_id, entry.track),
-                                  is_available=track_id in available)
+                                  is_available=track_id in available,
+                                  metadata=(metadata.get(track_id, AudioMetadata())
+                                            if metadata is not None and track_id in available
+                                            else entry.metadata))
                 if updated != entry:
                     self._tracks[track_id] = updated
                     self._revision += 1

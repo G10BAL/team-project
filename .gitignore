@@ -20,5 +20,6 @@ venv/
 *.sqlite
 *.sqlite3
 music/
+data/
 
 storage/

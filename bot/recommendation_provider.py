@@ -1,6 +1,7 @@
 """Adapter from the original recommendation models to queue Track objects."""
 
 import asyncio
+import logging
 import random
 from dataclasses import dataclass, replace
 
@@ -12,6 +13,8 @@ from bot.repository import DataRepository, RepositorySnapshot
 from recommender import (
     CollaborativeRecommender, ContentBasedRecommender, HybridRecommender, PopularityRecommender,
 )
+
+LOG = logging.getLogger(__name__)
 
 ALGORITHM_LABELS = {
     "popularity": "Popularity",
@@ -108,6 +111,20 @@ class RecommendationTrackProvider:
             reason if cold_start else result.explanation,
         ) for result in selected]
 
+    async def _persist(self, discord_user_id: int,
+                       results: list[TrackRecommendation]) -> list[TrackRecommendation]:
+        """Record the generated list; a storage failure must not stop playback."""
+        try:
+            list_id = await self.repository.save_recommendation_list(
+                discord_user_id, self.algorithm, [result.track for result in results])
+        except Exception:
+            LOG.exception("Unable to persist the recommendation list")
+            return results
+        if type(list_id) is not int:
+            return results
+        return [replace(result, track=replace(result.track, recommendation_list_id=list_id))
+                for result in results]
+
     async def get_recommendations(self, discord_user_id: int, limit: int,
                                   exclude_track_ids: set[str]) -> list[TrackRecommendation]:
         if type(limit) is not int or limit < 0:
@@ -123,7 +140,7 @@ class RecommendationTrackProvider:
                     snapshot = await self.repository.snapshot()
                     results = await asyncio.to_thread(self._rank, snapshot, user_id, limit, exclusions)
                     if snapshot.revision == await self.repository.revision():
-                        return results
+                        return await self._persist(discord_user_id, results)
                     # Feedback changed during fit: refit rather than commit stale preferences.
 
     async def get_tracks(self, discord_user_id: int, limit: int,

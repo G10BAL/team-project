@@ -7,12 +7,15 @@ A Discord music bot built with Python, designed for local music playback and per
 - Discord bot initialization
 - Slash command registration
 - `/ping` command
+- Local music playback with `/playrandom`, `/skip`, `/stop`, and `/leave`
+- Voice playback diagnostics with `/audiostatus`
 - Environment-based configuration
 
 ## Requirements
 
 - Python 3.12 (used by the Docker image)
 - Discord bot token
+- FFmpeg installed and available on `PATH`
 
 ## Installation
 
@@ -96,6 +99,24 @@ See [diagram documentation](docs/README.md) for implementation status, links to 
 | Command | Description |
 |---|---|
 | `/ping` | Check if the bot is online |
+| `/playrandom` | Join your voice channel and play files from the local library |
+| `/skip` | Skip the current track |
+| `/pause` | Pause playback |
+| `/resume` | Resume playback |
+| `/stop` | Stop playback |
+| `/leave` | Disconnect the bot from voice |
+| `/nowplaying` | Show the current track |
+| `/audiostatus` | Show voice issues, audio packet counts, and the last playback error |
+
+Place audio files in `music/`, or set `BOT_MUSIC_DIRECTORY` to your library path.
+The bot needs **Connect** and **Speak** permissions in the voice channel.
+In Stage channels, invite the bot to speak before starting playback.
+
+If the bot reports playback but you hear nothing, run `/audiostatus`.
+Check for server mute, Stage audience status, and missing Speak permission.
+If Opus packet counts increase and no voice issue is detected, check the bot's
+user volume and local mute, your Discord output device, and outbound UDP on the
+machine running the bot. Encoded packets alone do not confirm audio delivery.
 
 ## Development
 

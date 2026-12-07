@@ -21,6 +21,8 @@ if not GUILD_ID or not GUILD_ID.isdecimal():
 class ResonanceBot(commands.Bot):
     async def setup_hook(self) -> None:
         guild = discord.Object(id=int(GUILD_ID))
+        # Replace the test-guild definitions instead of retaining obsolete commands.
+        self.tree.clear_commands(guild=guild)
         self.tree.copy_global_to(guild=guild)
         synced = await self.tree.sync(guild=guild)
         print(f"[BOT] Synchronized {len(synced)} slash commands")

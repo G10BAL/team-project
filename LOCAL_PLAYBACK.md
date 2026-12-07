@@ -1,8 +1,9 @@
-# Resonance — local shuffle playback (prototype)
+# Resonance — local playback
 
-This implementation plays local files in shuffled order; it is **not** a persistent library,
-track-ID API, FIFO queue, listening history service, or recommendation integration.
-Those planned components are owned by issues #10, #11, #13, and #28.
+Local playback now uses the per-guild FIFO queue and injectable provider described
+in [QUEUE_PLAYBACK.md](QUEUE_PLAYBACK.md). Music selection remains local/manual or random;
+The integration branch adds all four original recommendation models backed by temporary memory;
+ratings, skips and history reset on restart. SQLite persistence is still pending.
 
 ## Requirements
 
@@ -20,8 +21,16 @@ play but the user heard silence. Do not silently upgrade these dependencies.
 ## Commands
 
 - `/ping`: test bot connectivity.
+- `/play <track>`: enqueue a local file with manual priority; queued/current tracks can be repeated.
+- `/search <query>`: list matching local paths.
+- `/remove <position>`: remove only that upcoming occurrence, preserving other repetitions.
+- `/playrecommended [algorithm]`: start/re-enable a selected model with explicit fallback reporting.
+- `/recommend [algorithm]`: preview requested/actual models and up to three results without changing the queue.
+- `/rate <score>`: owner rates the current track 1–5; data is lost on restart.
 - `/playrandom`: join the requester's voice channel and start local shuffle playback.
-- `/skip`: play the next random track.
+- `/queue [page]`: inspect sources, global positions, counts, owner and autoplay.
+- `/clearqueue`: clear upcoming tracks and disable autoplay.
+- `/skip`: play the next queued track.
 - `/pause`: pause the current track.
 - `/resume`: resume the paused track.
 - `/stop`: stop playback without disconnecting.
@@ -34,20 +43,33 @@ transmission to listeners. Verify audio using a real Discord client.
 
 ## Local verification
 
-```bash
-python -m pip install -r requirements.txt
-python -m unittest discover -s tests -v
-python -m py_compile bot/*.py
-python -m bot.main
-```
-
-Manual smoke test: `/ping`, `/playrandom`, audible output, `/pause`, `/resume`,
-`/skip`, `/nowplaying`, `/stop`, `/playrandom`, `/leave`.
+Use the single verification/startup block and manual server checklist in
+[QUEUE_PLAYBACK.md](QUEUE_PLAYBACK.md). Automated voice tests use fake voice/audio;
+a separate smoke test reads Opus frames from real FFmpeg. Neither proves audible
+Discord delivery. Only the session owner in the bot's voice channel controls an
+active session; owner departure releases it. The 25-entry manual limit counts every
+occurrence; the 3-entry automatic limit is independent. Automatic selection excludes
+current and all queued track IDs even when manual IDs repeat.
 
 ## Current limitations
 
-- No database or recommendation integration.
-- No catalogue metadata: display names are derived from file stems.
-- No FIFO queue or `/play <track_id>`; these belong to existing issues.
-- No listening event persistence or elapsed time attribution.
-- Automated tests cover library selection but not live voice I/O.
+- No SQLite/SQLCipher or persistent history; recommendation feedback is temporary.
+- Active random/recommendation mode or selected-model changes require `/stop`.
+- Local titles are file stems; queue IDs are relative POSIX paths.
+- Queue/player state is in memory and does not survive process restart.
+- Slash commands are synced to the configured test guild only.
+- The maintainer reported successful manual Discord testing on 2026-12-07.
+  The final disconnect outcome correction is covered by an offline regression test;
+  automated tests do not establish audible delivery or live multi-server behavior.
+- The new memory-backed recommendation commands have not been tested live. Use the
+  recommendation checklist in QUEUE_PLAYBACK.md before the demonstration.
+
+Both recommendation commands offer Popularity (default), Content-Based,
+Collaborative Filtering and Hybrid. Content metadata is read from real embedded
+audio tags through Mutagen. Missing evidence falls back explicitly; all feedback
+remains temporary. See the fallback rules in README.md and QUEUE_PLAYBACK.md.
+
+Search/autocomplete return only exact title/filename/relative-path matches when
+available, otherwise relevant partial matches. `3` and `3.mp3` select 3.mp3; `mp3`
+lists MP3 files. Identical titles in different folders require a precise `/play`
+selection. A fragment of a file extension does not create unrelated title matches.

@@ -1,0 +1,1 @@
+"""Resonance Discord bot package."""

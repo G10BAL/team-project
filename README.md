@@ -12,9 +12,10 @@ G10BAL's original models. Python 3.12, discord.py and FFmpeg.
   Automatic selection excludes current, queued and session-removed track IDs.
 - Popularity, Content-Based, Collaborative Filtering and Hybrid recommendations
   using the unmodified [original implementations](recommender/).
-- Explicit ratings, skip feedback and outcome history through an async repository
-  interface. **All feedback, ID mappings and queue state are in memory and reset
-  on restart.** No users, ratings or metadata are fabricated at startup.
+- Explicit ratings, skip feedback, outcome history, catalogue metadata, favourites,
+  onboarding state and generated recommendation lists are **persisted** in SQLite
+  (`bot/sqlite_repository.py`) and survive restarts. Queue and player state remain in
+  memory. No users, ratings or metadata are fabricated at startup.
 - Real embedded artist, genre and tags read with Mutagen when available.
 - A non-root Docker image containing the bot, recommendation package, FFmpeg and
   Opus; Compose mounts music read-only at `/music`.
@@ -26,21 +27,39 @@ checks do not establish live multi-server command deployment.
 
 - [Initial database schema](database/initial_structure.sql) and
   [schema diagram](database/schema.png), imported unchanged with their original
-  Git history. The SQL can be validated independently; the running bot uses
-  `InMemoryRepository`, not this schema.
+  Git history, followed by
+  [migration 002](database/migrations/002_runtime_persistence.sql) (real algorithm
+  identifiers, `playback_events`, onboarding, availability, revision counter).
 - [Original UML sources and rendered diagrams](docs/README.md), preserved as a
   baseline. Their dated implementation descriptions precede this integration;
   the team lead remains responsible for updating the diagrams.
-- [Compose configuration](compose.yaml), including reserved `/app/data` storage.
-  The current memory backend does not write a database into that volume.
+- [Compose configuration](compose.yaml); the database lives at
+  `/app/data/resonance.db` on the `resonance-data` volume.
 
 ## Planned work
 
-SQLite/SQLCipher repository implementation, migrations, encryption/key handling,
-start/end session persistence, durable feedback delivery and crash recovery remain
-with the database developer. The initial schema's status and algorithm constraints
-need an agreed migration for `stopped`/`error` and the real model/fallback identifiers.
-No database backend or schema redesign is implemented here.
+SQLCipher encryption and key handling (issue #17), start/end listening-session rows,
+retrying undelivered feedback after a crash, and user-facing commands for favourites
+and onboarding remain open. The repository already provides `add_favourite`,
+`complete_onboarding` and `history`; only the Discord commands are missing.
+
+## Persistence
+
+`bot/database.py` resolves `RESONANCE_DB_PATH` (Docker: `/app/data/resonance.db`;
+local default: `./data/resonance.db`, anchored to the repository rather than the
+working directory), opens the connection with `foreign_keys=ON`, a busy timeout and WAL
+where supported, and applies forward-only migrations, each in one transaction, recorded
+in `schema_migrations`. A database newer than the application is refused.
+
+`SQLiteRepository` runs one serialised connection in a worker thread. Every operation is
+a single transaction that rolls back on failure, SQL is parameterized, and Discord IDs
+are stored only in `users.discord_id`; all other tables and the recommender use the
+internal `users.id`/`tracks.id`. The bot opens it in `setup_hook` and closes it in
+`close()`.
+
+**SQLCipher seam:** `open_connection(path, connect=..., key_setup=...)` takes a DB-API
+`connect` (for example `sqlcipher3.dbapi2.connect`) and a `key_setup` hook that runs
+before any other statement. Key policy belongs to issue #17.
 
 Live verification of the new recommendation choices, global command deployment,
 persistent experiment/evaluation data and UML updates are still pending. The

@@ -231,7 +231,9 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                 await interaction.followup.send("Rating could not be saved. Try again later.", ephemeral=True)
                 return
         await interaction.followup.send(
-            f"Rated {track_label(track)}: {score}/5. Ratings are lost when the bot restarts.",
+            f"Rated {track_label(track)}: {score}/5. "
+            + ("Saved." if getattr(repository, "persistent", False)
+               else "Ratings are lost when the bot restarts."),
             ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.tree.command(name="recommend", description="Preview up to three recommendations without changing the queue")

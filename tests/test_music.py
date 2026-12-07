@@ -16,6 +16,7 @@ from discord.ext import commands
 from bot.music import register_music_commands
 from bot.player import MusicPlayer
 from bot.queue import Track
+from bot.repository import InMemoryRepository
 from playback_fakes import FakeSource, FakeVoice, eventually
 
 
@@ -47,7 +48,8 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(factory.stop)
         self.bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
         self.bot._connection.user = SimpleNamespace(id=999)
-        register_music_commands(self.bot)
+        self.repository = InMemoryRepository()
+        register_music_commands(self.bot, self.repository)
         self.listener = self.bot.extra_events["on_voice_state_update"][0]
         self.guild, self.channel = self.make_guild(1)
         self.owner = self.member(42, self.guild, self.channel)
@@ -99,7 +101,7 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
     def test_existing_and_new_commands_registered_with_real_discord(self):
         self.assertEqual({cmd.name for cmd in self.bot.tree.get_commands()}, {
             "playrandom", "skip", "pause", "resume", "stop", "leave", "nowplaying",
-            "audiostatus", "queue", "clearqueue", "play", "search", "remove",
+            "audiostatus", "queue", "clearqueue", "play", "search", "remove", "rate", "recommend", "playrecommended",
         })
         self.assertTrue(self.bot.intents.voice_states)
 
@@ -590,8 +592,174 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
             with patch("builtins.print"):
                 await namespace["ResonanceBot"].setup_hook(self.bot)
         sync.assert_awaited_once()
-        self.assertEqual(len(remote_names), 14)
+        self.assertEqual(len(remote_names), 17)
         self.assertNotIn("move", remote_names)
         self.assertEqual(remote_names, {command.name for command in self.bot.tree.get_commands()})
         self.assertIsNone(self.bot.tree.get_command("move", guild=guild))
         self.assertIsNotNone(self.bot.tree.get_command("custom", guild=other_guild))
+
+    async def test_rate_updates_current_owner_feedback_and_validates_score(self):
+        player = await self.start()
+        for score in (5, 2):
+            result = await self.command("rate", score=score)
+            self.assertIn(f"{score}/5", result.followup.send.call_args.args[0])
+            self.assertIn("lost when the bot restarts", result.followup.send.call_args.args[0])
+        before = await self.repository.snapshot()
+        self.assertEqual(len(before.interactions), 1)
+        self.assertEqual(before.interactions[0].score, 2)
+        self.assertEqual(before.interactions[0].skip_count, 0)
+        for score in (0, 6, True, 2.5):
+            response = await self.command("rate", score=score)
+            self.assertIn("Score must", response.followup.send.call_args.args[0])
+        self.assertEqual((await self.repository.snapshot()).interactions, before.interactions)
+        self.assertEqual(player.current.track_id,
+                         next(entry.track.track_id for entry in before.tracks
+                              if entry.internal_id == before.interactions[0].track_id))
+
+    async def test_new_recommendation_commands_enforce_owner_and_channel(self):
+        player = await self.start()
+        for name, args in (("rate", {"score": 5}), ("recommend", {}), ("playrecommended", {})):
+            result = await self.command(name, self.other, **args)
+            self.assertIn("Only the session owner", result.followup.send.call_args.args[0])
+        self.owner.voice = None
+        for name, args in (("rate", {"score": 5}), ("recommend", {}), ("playrecommended", {})):
+            result = await self.command(name, **args)
+            self.assertIn("Join", result.followup.send.call_args.args[0])
+        self.assertEqual((await self.repository.snapshot()).interactions, ())
+        self.assertTrue(player.active)
+
+    async def test_recommend_preview_is_personal_and_does_not_create_or_modify_queue(self):
+        path = self.root / "song4.mp3"
+        await self.repository.save_rating(500, Track(path.name, path, path.stem), 5)
+        preview = await self.command("recommend")
+        text = preview.followup.send.call_args.args[0]
+        self.assertIn("[popularity] song4.mp3", text)
+        self.assertIn("1 distinct users", text)
+        self.assertEqual(self.created, [])
+        self.channel.connect.assert_not_awaited()
+        player = await self.start()
+        before = player.queue.snapshot()
+        provider = player.provider
+        preview = await self.command("recommend")
+        text = preview.followup.send.call_args.args[0]
+        self.assertIn("queue unchanged", text)
+        for track_id in player.excluded_track_ids:
+            self.assertNotIn(track_id, text)
+        self.assertEqual(player.queue.snapshot(), before)
+        self.assertIs(player.provider, provider)
+
+    async def test_recommend_cold_start_and_empty_results_report_actual_algorithm(self):
+        preview = await self.command("recommend")
+        text = preview.followup.send.call_args.args[0]
+        self.assertIn("[random]", text)
+        self.assertIn("No positive ratings", text)
+        for path in self.root.glob("*.mp3"):
+            path.unlink()
+        preview = await self.command("recommend")
+        self.assertIn("No eligible tracks", preview.followup.send.call_args.args[0])
+        self.assertEqual(self.created, [])
+
+    async def test_playrecommended_uses_real_provider_and_preserves_manual_requests(self):
+        path = self.root / "song3.mp3"
+        await self.repository.save_rating(500, Track(path.name, path, path.stem), 5)
+        await self.command("playrecommended")
+        player = self.created[-1]
+        await eventually(player.voice.is_playing)
+        self.assertEqual(player.mode, "recommendation")
+        self.assertIs(player.provider.repository, self.repository)
+        self.assertEqual(player.current.track_id, path.name)
+        self.assertEqual(player.current.algorithm, "popularity")
+        self.assertEqual(player.current.source, "recommendation")
+        self.assertIsNone(player.current.database_id)
+        await self.command("play", track=player.current.track_id)
+        await self.command("play", track=player.current.track_id)
+        self.assertEqual(player.queue.manual_count, 2)
+        self.assertEqual(player.queue.snapshot()[0].source, "manual")
+        self.assertEqual(player.queue.snapshot()[1].source, "manual")
+        self.assertEqual(player.mode, "recommendation")
+
+    async def test_mode_switch_requires_stop_and_same_mode_reenable_preserves_worker(self):
+        player = await self.start()
+        task, provider, before = player.task, player.provider, player.queue.snapshot()
+        rejected = await self.command("playrecommended")
+        self.assertIn("Use /stop", rejected.followup.send.call_args.args[0])
+        self.assertIs(player.task, task)
+        self.assertIs(player.provider, provider)
+        self.assertEqual(player.queue.snapshot(), before)
+        await self.command("stop")
+        await self.command("playrecommended")
+        recommended = self.created[-1]
+        await eventually(recommended.voice.is_playing)
+        rejected = await self.command("playrandom")
+        self.assertIn("Use /stop", rejected.followup.send.call_args.args[0])
+        task, provider = recommended.task, recommended.provider
+        await self.command("clearqueue")
+        await self.command("playrecommended")
+        self.assertIs(recommended.task, task)
+        self.assertIs(recommended.provider, provider)
+        self.assertTrue(recommended.autoplay)
+
+    async def test_recommendation_guilds_share_repository_but_not_players_or_providers(self):
+        await self.command("playrecommended")
+        a = self.created[-1]
+        await eventually(a.voice.is_playing)
+        guild, channel = self.make_guild(2)
+        owner = self.member(77, guild, channel)
+        await self.command("playrecommended", owner, guild)
+        b = self.created[-1]
+        await eventually(b.voice.is_playing)
+        self.assertIsNot(a.provider, b.provider)
+        self.assertIs(a.provider.repository, b.provider.repository)
+        self.assertIsNot(a.queue, b.queue)
+        await self.command("rate", score=1)
+        await self.command("rate", owner, guild, score=5)
+        snapshot = await self.repository.snapshot()
+        uid_a = await self.repository.get_or_create_user(42)
+        uid_b = await self.repository.get_or_create_user(77)
+        scores = {row.user_id: row.score for row in snapshot.interactions}
+        self.assertEqual(scores[uid_a], 1)
+        self.assertEqual(scores[uid_b], 5)
+        await self.command("stop")
+        self.assertTrue(b.active)
+
+    async def test_command_skip_feedback_is_recorded_before_next_track_and_stop_is_not_a_skip(self):
+        await self.command("play", track="song0")
+        player = self.created[-1]
+        await eventually(player.voice.is_playing)
+        await self.command("play", track="song0")
+        await self.command("play", track="song1")
+        await self.command("skip")
+        await eventually(lambda: len(player.voice.played) == 2)
+        await self.command("skip")
+        await eventually(lambda: len(player.voice.played) == 3)
+        await self.command("stop")
+        events = await self.repository.outcomes()
+        self.assertEqual([event.status for event in events], ["skipped", "skipped", "stopped"])
+        self.assertEqual((await self.repository.snapshot()).interactions[0].skip_count, 2)
+
+    async def test_recommend_and_playrecommended_provider_errors_are_reported(self):
+        with patch("bot.music.RecommendationTrackProvider.get_recommendations", side_effect=RuntimeError("model failed")):
+            with self.assertLogs("bot.music", level="ERROR"):
+                result = await self.command("recommend")
+            self.assertIn("lookup failed", result.followup.send.call_args.args[0])
+        with patch("bot.music.RecommendationTrackProvider.get_tracks", side_effect=RuntimeError("selection failed")):
+            with self.assertLogs("bot.player", level="ERROR"):
+                await self.command("playrecommended")
+                await self.created[-1].task
+        player = self.created[-1]
+        self.assertFalse(player.active)
+        self.assertFalse(player.autoplay)
+        self.assertIn("Track provider failed", player.last_error)
+        self.assertIsNone(player.last_outcome)
+
+    async def test_rate_handles_no_current_track_and_repository_failure(self):
+        player = await self.start()
+        with patch.object(self.repository, "save_rating", side_effect=RuntimeError("repository failed")):
+            with self.assertLogs("bot.music", level="ERROR"):
+                result = await self.command("rate", score=4)
+        self.assertIn("could not be saved", result.followup.send.call_args.args[0])
+        await self.command("stop")
+        result = await self.command("rate", score=4)
+        self.assertIn("Nothing is playing", result.followup.send.call_args.args[0])
+        self.assertEqual((await self.repository.snapshot()).interactions, ())
+        self.assertFalse(player.active)

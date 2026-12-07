@@ -2,7 +2,8 @@
 
 Local playback now uses the per-guild FIFO queue and injectable provider described
 in [QUEUE_PLAYBACK.md](QUEUE_PLAYBACK.md). Music selection remains local/manual or random;
-SQLite, persistent listening history and actual ML recommendations are pending.
+The integration branch adds popularity recommendations backed by temporary memory;
+ratings, skips and history reset on restart. SQLite persistence is still pending.
 
 ## Requirements
 
@@ -23,6 +24,9 @@ play but the user heard silence. Do not silently upgrade these dependencies.
 - `/play <track>`: enqueue a local file with manual priority; queued/current tracks can be repeated.
 - `/search <query>`: list matching local paths.
 - `/remove <position>`: remove only that upcoming occurrence, preserving other repetitions.
+- `/playrecommended`: start/re-enable popularity selection with filtered random cold start.
+- `/recommend`: preview up to three recommendations without changing the queue.
+- `/rate <score>`: owner rates the current track 1–5; data is lost on restart.
 - `/playrandom`: join the requester's voice channel and start local shuffle playback.
 - `/queue [page]`: inspect sources, global positions, counts, owner and autoplay.
 - `/clearqueue`: clear upcoming tracks and disable autoplay.
@@ -49,10 +53,13 @@ current and all queued track IDs even when manual IDs repeat.
 
 ## Current limitations
 
-- No database or recommendation integration, persistent history or feedback commands.
+- No SQLite/SQLCipher or persistent history; recommendation feedback is temporary.
+- Active random/recommendation mode changes require `/stop`.
 - Local titles are file stems; queue IDs are relative POSIX paths.
 - Queue/player state is in memory and does not survive process restart.
 - Slash commands are synced to the configured test guild only.
 - The maintainer reported successful manual Discord testing on 2026-12-07.
   The final disconnect outcome correction is covered by an offline regression test;
   automated tests do not establish audible delivery or live multi-server behavior.
+- The new memory-backed recommendation commands have not been tested live. Use the
+  recommendation checklist in QUEUE_PLAYBACK.md before the demonstration.

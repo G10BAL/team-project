@@ -12,6 +12,8 @@ from bot.library import find_tracks, music_directory
 from bot.local_search import AmbiguousTrack, LocalTrackSearch, readable_file, selection_value
 from bot.player import MusicPlayer
 from bot.queue import Track
+from bot.recommendation_provider import RecommendationTrackProvider
+from bot.repository import DataRepository, InMemoryRepository
 
 LOG = logging.getLogger(__name__)
 
@@ -37,7 +39,8 @@ def voice_issue(voice: discord.VoiceClient) -> str | None:
     return None
 
 
-def register_music_commands(bot: commands.Bot) -> None:
+def register_music_commands(bot: commands.Bot, repository: DataRepository | None = None) -> None:
+    repository = repository if repository is not None else InMemoryRepository()
     players: dict[int, MusicPlayer] = {}
     locks: dict[int, asyncio.Lock] = {}
     local_search = LocalTrackSearch()
@@ -70,7 +73,8 @@ def register_music_commands(bot: commands.Bot) -> None:
 
     async def start_or_enqueue(interaction: discord.Interaction,
                                requested: Track | None = None,
-                               expected_epoch: int | None = None) -> None:
+                               expected_epoch: int | None = None,
+                               requested_mode: str = "random") -> None:
         async with guild_lock(interaction.guild.id):
             if expected_epoch is not None and expected_epoch != queue_epochs.get(interaction.guild.id, 0):
                 await interaction.followup.send(
@@ -104,6 +108,10 @@ def register_music_commands(bot: commands.Bot) -> None:
                 await interaction.followup.send("FFmpeg is missing on the bot host.", ephemeral=True)
                 return
             if requested is None and previous and previous.running:
+                if previous.mode != requested_mode:
+                    await interaction.followup.send(
+                        f"Current mode: {previous.mode}. Use /stop before changing playback mode.", ephemeral=True)
+                    return
                 issue = voice_issue(voice)
                 if issue:
                     await interaction.followup.send(f"⚠️ {issue}", ephemeral=True)
@@ -144,7 +152,9 @@ def register_music_commands(bot: commands.Bot) -> None:
             player = previous if previous and previous.running else None
             new_session = player is None
             if new_session:
-                player = MusicPlayer(voice, interaction.channel, interaction.user.id)
+                provider = RecommendationTrackProvider(repository) if requested_mode == "recommendation" else None
+                player = MusicPlayer(voice, interaction.channel, interaction.user.id, provider,
+                                     on_outcome=repository.record_outcome, mode=requested_mode)
             if requested is not None:
                 try:
                     position = player.enqueue_manual(requested)
@@ -161,7 +171,7 @@ def register_music_commands(bot: commands.Bot) -> None:
                     allowed_mentions=discord.AllowedMentions.none())
             else:
                 await interaction.followup.send(
-                    f"▶️ Shuffle playback started. **{len(tracks)}** local tracks available.")
+                    f"▶️ {requested_mode.capitalize()} playback started. **{len(tracks)}** local tracks available.")
 
     @bot.tree.command(name="playrandom", description="Start local shuffle playback or re-enable autoplay")
     @app_commands.guild_only()
@@ -171,6 +181,83 @@ def register_music_commands(bot: commands.Bot) -> None:
             return
         await interaction.response.defer()
         await start_or_enqueue(interaction)
+
+    @bot.tree.command(name="playrecommended", description="Play personalized popularity recommendations")
+    @app_commands.guild_only()
+    async def playrecommended(interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Use this command in a server.", ephemeral=True)
+            return
+        await interaction.response.defer()
+        await start_or_enqueue(interaction, requested_mode="recommendation")
+
+    @bot.tree.command(name="rate", description="Rate the current track from 1 to 5 (temporary storage)")
+    @app_commands.guild_only()
+    async def rate(interaction: discord.Interaction, score: app_commands.Range[int, 1, 5]) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None:
+            await interaction.followup.send("Use this command in a server.", ephemeral=True)
+            return
+        async with guild_lock(interaction.guild.id):
+            if await same_channel_voice(interaction) is None:
+                return
+            player = players.get(interaction.guild.id)
+            if not await can_control(interaction, player):
+                return
+            if player is None or not player.active or player.current is None:
+                await interaction.followup.send("Nothing is playing.", ephemeral=True)
+                return
+            if type(score) is not int or not 1 <= score <= 5:
+                await interaction.followup.send("Score must be an integer from 1 to 5.", ephemeral=True)
+                return
+            track = player.current
+            try:
+                await repository.save_rating(interaction.user.id, track, score)
+            except Exception:
+                LOG.exception("Unable to save rating")
+                await interaction.followup.send("Rating could not be saved. Try again later.", ephemeral=True)
+                return
+        await interaction.followup.send(
+            f"Rated {track_label(track)}: {score}/5. Ratings are lost when the bot restarts.",
+            ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.tree.command(name="recommend", description="Preview up to three recommendations without changing the queue")
+    @app_commands.guild_only()
+    async def recommend(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.followup.send("Use this command in a server.", ephemeral=True)
+            return
+        async with guild_lock(interaction.guild.id):
+            channel = interaction.user.voice.channel if interaction.user.voice else None
+            voice = interaction.guild.voice_client
+            if channel is None or (voice and voice.is_connected() and channel != voice.channel):
+                await interaction.followup.send("Join the bot's voice channel, or join voice before starting a session.",
+                                                ephemeral=True)
+                return
+            player = players.get(interaction.guild.id)
+            if not await can_control(interaction, player):
+                return
+            exclusions = player.excluded_track_ids if player else set()
+        try:
+            results = await RecommendationTrackProvider(repository).get_recommendations(
+                interaction.user.id, 3, exclusions)
+        except Exception:
+            LOG.exception("Recommendation lookup failed")
+            await interaction.followup.send("Recommendation lookup failed. Try again later.", ephemeral=True)
+            return
+        # Preview never mutates the queue, even if playback advanced during model work.
+        async with guild_lock(interaction.guild.id):
+            current = players.get(interaction.guild.id)
+            blocked = current.excluded_track_ids if current else set()
+            results = [result for result in results if result.track.track_id not in blocked]
+        lines = ["Recommendations (queue unchanged):"]
+        lines.extend(f"{i}. [{result.track.algorithm}] {track_label(result.track)} — {result.explanation[:180]}"
+                     for i, result in enumerate(results, 1))
+        if not results:
+            lines.append("No eligible tracks are available after exclusions.")
+        await interaction.followup.send(
+            "\n".join(lines), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
     @bot.tree.command(name="play", description="Find a local track and add it to the manual queue")
     @app_commands.describe(track="Select a local track, or enter its title or exact relative path")
@@ -352,7 +439,7 @@ def register_music_commands(bot: commands.Bot) -> None:
         if not 1 <= page <= pages:
             await interaction.response.send_message(f"Invalid page. Choose 1–{pages}.", ephemeral=True)
             return
-        lines = [f"Autoplay: {'on' if player.autoplay else 'off'}",
+        lines = [f"Autoplay: {'on' if player.autoplay else 'off'}", f"Mode: {player.mode}",
                  f"Session owner: <@{player.owner_id}>",
                  f"Upcoming: {player.queue.manual_count}/{player.queue.MANUAL_LIMIT} manual, "
                  f"{player.queue.automatic_count}/{player.queue.AUTOMATIC_LIMIT} automatic",

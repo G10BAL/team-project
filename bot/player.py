@@ -2,9 +2,10 @@
 
 import asyncio
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Awaitable, Callable, Literal
+from uuid import uuid4
 
 import discord
 
@@ -21,6 +22,7 @@ class PlaybackOutcome:
     track: Track
     status: PlaybackStatus
     listened_seconds: float
+    event_id: str = field(default_factory=lambda: uuid4().hex)
 
 
 class CountingOpusAudio(discord.FFmpegOpusAudio):
@@ -56,12 +58,17 @@ class MusicPlayer:
 
     def __init__(self, voice: discord.VoiceClient,
                  text_channel: discord.abc.Messageable, owner_id: int,
-                 provider: TrackProvider | None = None) -> None:
+                 provider: TrackProvider | None = None, *,
+                 on_outcome: Callable[[PlaybackOutcome], Awaitable[None]] | None = None,
+                 mode: Literal["random", "recommendation"] = "random") -> None:
         self.voice = voice
         self.voice_channel = voice.channel
         self.text_channel = text_channel
         self.owner_id = owner_id
         self.provider = provider if provider is not None else RandomTrackProvider()
+        self.mode = mode
+        self.on_outcome = on_outcome
+        self._feedback_task: asyncio.Task[None] | None = None
         self.queue = MusicQueue()
         self.current: Track | None = None
         self.source: CountingOpusAudio | None = None
@@ -141,6 +148,8 @@ class MusicPlayer:
         if self.running and self.task is not asyncio.current_task():
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
+        if self._feedback_task is not None:
+            await asyncio.shield(self._feedback_task)
 
     def skip(self) -> bool:
         if (not self.active or self._interruption is not None
@@ -168,6 +177,10 @@ class MusicPlayer:
             await self.text_channel.send(message, allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             LOG.warning("Unable to send playback message", exc_info=True)
+
+    @property
+    def excluded_track_ids(self) -> set[str]:
+        return self._excluded()
 
     def _excluded(self) -> set[str]:
         return (self.queue.ids() | self._removed_track_ids
@@ -315,7 +328,17 @@ class MusicPlayer:
                 source.frames_read * 0.02 if source is not None else 0.0,
             )
             LOG.info("Playback outcome: %s", self.last_outcome)
+            if self.on_outcome is not None:
+                self._feedback_task = asyncio.create_task(self._emit_outcome(self.last_outcome))
+                await asyncio.shield(self._feedback_task)
         return status
+
+    async def _emit_outcome(self, outcome: PlaybackOutcome) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await self.on_outcome(outcome)
+        except Exception:
+            LOG.exception("Unable to deliver playback feedback for event %s", outcome.event_id)
 
     async def _run(self) -> None:
         failures = 0
@@ -326,7 +349,7 @@ class MusicPlayer:
                     notify_empty = self.active and self.autoplay and self.voice.is_connected()
                     self.active = False
                     if notify_empty:
-                        await self._announce("⚠️ No supported music files were found.")
+                        await self._announce("⚠️ No playable tracks are available for this session.")
                     break
                 self.current = track
                 if self.autoplay and self.queue.automatic_count <= self.REFILL_THRESHOLD:

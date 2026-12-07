@@ -1,8 +1,10 @@
 # Per-guild queue and provider integration
 
-The December 8 demonstration uses local music without SQLite or ML. Each guild has
-one `MusicPlayer`, one in-memory `MusicQueue`, its own default `RandomTrackProvider`
-and a command lock. `library.py`, the entry point's test-guild deployment and
+The December 8 demonstration uses local music and the existing popularity ML model
+without SQLite. Each guild has one `MusicPlayer`, one in-memory `MusicQueue`, its
+own random/recommendation provider and a command lock. A single async repository
+holds the catalogue, explicit ratings, skip counts and event history for the app.
+**All repository data and queue state are lost when the application restarts.** `library.py`, the entry point's test-guild deployment and
 dependency pins are preserved. Slash commands are still synced only to `DISCORD_GUILD_ID` by `main.py`.
 
 ## Commands and ownership
@@ -12,7 +14,10 @@ dependency pins are preserved. Slash commands are still synced only to `DISCORD_
 | `/ping` | Check connectivity |
 | `/play <track>` | Add/promote a local track to the manual FIFO; start a manual session if idle |
 | `/search <query>` | List up to 10 available local matches without joining voice |
-| `/playrandom` | Start a session or re-enable autoplay for its owner |
+| `/playrandom` | Start/re-enable independent local random playback |
+| `/playrecommended` | Start/re-enable the recommendation provider |
+| `/rate <score>` | Owner rates current track 1–5 in temporary storage |
+| `/recommend` | Show up to 3 personal results, actual algorithm and explanation without changing the queue |
 | `/queue [page]` | Show sources, global positions, owner, counts and autoplay; 10 entries per page |
 | `/remove <position>` | Remove an upcoming entry using its current global position |
 | `/clearqueue` | Clear upcoming tracks and disable autoplay; keep the current track |
@@ -47,7 +52,10 @@ remains the complete relative path. Long displayed paths are abbreviated with `�
 
 An idle `/play` starts a manual-only session with autoplay off. In an existing
 session it preserves the current autoplay setting and never interrupts current
-audio. `/playrandom` can enable automatic selection in a manual session. A track
+audio. A new manual session has random mode configured and autoplay off;
+`/playrandom` can enable that mode. Switching between active random and recommendation
+modes requires `/stop`, including when autoplay is disabled. A manual addition
+preserves the current mode and provider. A track
 already waiting as random/recommendation is promoted to the end of the manual
 FIFO, retaining its database/recommendation metadata. Every later manual request
 creates a separate occurrence, including requests for currently playing or already
@@ -132,15 +140,16 @@ cancellation and keep requests bounded. Cancelling an await does not kill its
 underlying disk/model thread; obsolete results must have no playback side effects.
 `source` describes how a track entered playback, independently of `algorithm`.
 The local provider sets `source='random', algorithm='random'`, with DB fields unset.
-A future ML provider must set `source='recommendation'` and keep its actual algorithm
-in `algorithm`; it shares the three-track automatic quota with random selection.
+`RecommendationTrackProvider` sets `source='recommendation'` and `algorithm='popularity'`
+for ranked results, or honest random labels on cold start. Future providers must
+also preserve the actual algorithm; all automatic sources share the three-track quota.
 Automatic provider batches cannot inject manual entries. Manual promotion changes
 only `source`, preserving integer IDs and algorithm/list metadata. None of these
 labels or queue edits write to SQLite or alter recommendation scoring.
 
 ## Playback outcomes and integration boundary
 
-`PlaybackOutcome(discord_user_id, track, status, listened_seconds)` is recorded as
+`PlaybackOutcome(discord_user_id, track, status, listened_seconds, event_id=...)` is recorded as
 `MusicPlayer.last_outcome` and logged for each selected track:
 
 | Status | Meaning |
@@ -158,9 +167,14 @@ Interruption takes precedence over zero-frame detection. On cancellation the fra
 count is a snapshot while the audio thread is stopping.
 
 `last_outcome` is not a persistence/event API and cannot recover all prior events.
-For the December 14 MVP, add explicit session start/end hooks and a DB adapter;
-do not poll this field or count `stopped`/`error` as skips. No SQLite/ML code,
-feedback commands, catalogue DB synchronization or scoring changes are included.
+The optional async `on_outcome` callback receives each occurrence directly; no
+polling is used. Each event has a fresh `event_id`, and the repository deduplicates
+retries by that ID while counting distinct repetitions separately. Callback work
+is shielded during worker cancellation, and `/stop` drains in-flight feedback.
+Delivery failures/timeouts (five seconds) are logged without rewriting the playback
+status; a persistent backend will need its own durable retry policy. Natural
+completion waits for feedback before continuing, so the next refill sees new skips.
+Full start/end persistence and crash recovery still require a future DB integration.
 
 ## Verification and manual server test
 
@@ -172,11 +186,12 @@ manual Discord testing on 2026-12-07; individual checklist results were not reco
 separately. Automated voice/HTTP tests remain distinct from that manual report.
 Final review added a disconnect-finalization regression: a completed audio callback
 cannot mark a track finished if voice disconnected before its outcome was recorded.
-This final status-only correction was verified offline. The startup sync
+That earlier build's manual report does not verify the new recommendation demo.
+Current automated tests cover both the existing bot and the merged ML test suite. The startup sync
 regression compiles only the actual client/ping definitions from `main.py` (without
 executing its environment-loading code) and intercepts the HTTP bulk replacement.
 It checks that obsolete local guild definitions are absent from the sync payload,
-which contains the current 14 commands, while other guild definitions are preserved.
+which contains the current 17 commands, while other guild definitions are preserved.
 At startup, `setup_hook` clears local definitions for `DISCORD_GUILD_ID`, copies the
 current global definitions there and bulk-syncs that authoritative set. Obsolete
 remote guild commands are removed by this sync; only the configured guild is synced.
@@ -188,12 +203,12 @@ stops it. No configuration is overwritten.
 ```bash
 source .venv/bin/activate && \
 python -m pip check && \
-python -m compileall -q bot tests && \
+python -m compileall -q bot recommender tests && \
 python -m unittest discover -s tests -v && \
 python -m bot.main
 ```
 
-1. In the configured test guild, check that all 14 slash commands appear. Run
+1. In the configured test guild, check that all 17 slash commands appear. Run
    `/ping`, join voice, `/playrandom`, and verify audible output with a real client.
 2. Run `/search` and select `/play` autocomplete results. Verify a fresh manual
    session plays only those requests. Duplicate titles must require a precise
@@ -225,3 +240,84 @@ python -m bot.main
 
 Automated guild separation tests do not imply global command deployment. Test
 multi-server voice behavior separately when multi-server registration is added.
+
+## Recommendation provider and temporary storage
+
+`RecommendationTrackProvider` in `bot/recommendation_provider.py` implements the
+unchanged TrackProvider method. It refreshes the real file catalogue, maps Discord
+IDs to internal numeric users and relative queue IDs to internal numeric tracks,
+and fits/recommends using G10BAL's unmodified `PopularityRecommender`. Catalogue
+metadata contains only actual file stems/paths and availability; genre/artist/tags
+are not fabricated. Missing/unreadable tracks remain in the repository as unavailable
+so their IDs and prior feedback are retained if the files return.
+
+All scanning, file checks, fitting and ranking run off the event loop. Repository
+snapshots are immutable and revisioned. If data changes while fitting, the provider
+recomputes before returning; a whole request has a 15-second deadline. Per-request
+model instances isolate cancelled late computations. Current, pending and explicitly
+removed IDs are converted to model IDs before selection and rechecked by the player
+when a refill commits. Existing queued tracks are not retroactively reranked after
+a rating; the next refill uses current feedback. Manual requests remain explicit
+user choices even when automatic selection would reject that track.
+
+The existing model filters unavailable tracks, personal ratings 1/2 and personal
+skip_count >= 2. Positive scores count distinct users rating 4/5. When no eligible
+candidate has a positive count, random fallback samples from the **entire** eligible
+pool, never only the first three IDs. Fallback uses `algorithm='random', source='random'`;
+ranked popularity uses `algorithm='popularity', source='recommendation'`. Model
+errors are reported as errors rather than disguised as cold start. A small/empty
+pool yields fewer/zero results. `/recommend` never adds/reorders/removes queue entries.
+
+Internal in-memory IDs are stable only during this process and are never copied
+into `Track.database_id` or `recommendation_list_id`. The temporary backend supplies
+no database IDs; a future persistent backend may explicitly supply a real
+`Track.database_id`, which the provider preserves without substituting a model ID.
+
+### Async repository replacement contract
+
+`register_music_commands(bot, repository=...)` accepts a shared `DataRepository`
+implementation. Omitting it creates one empty `InMemoryRepository` for this bot
+registration; each guild receives a separate provider using that same repository.
+The storage protocol is in `bot/repository.py`:
+
+| Method | Required behavior for SQLite/SQLCipher |
+| --- | --- |
+| `sync_catalogue(tracks)` | Upsert real relative IDs/paths/titles, keep stable internal IDs, mark absent files unavailable without deleting history |
+| `get_or_create_user(discord_user_id)` | Map real Discord snowflake to a stable positive internal ID; store the snowflake losslessly (e.g. TEXT) |
+| `snapshot()` | Consistent `RepositorySnapshot(revision, tracks, interactions)` with immutable catalogue entries and one aggregate per internal user/track |
+| `revision()` | Monotonic version updated atomically with catalogue/feedback changes, so stale model results can be detected |
+| `save_rating(discord_user_id, track, score)` | Validate integer 1–5 and upsert the explicit score, preserving skip counts; do not generate default ratings |
+| `record_outcome(outcome)` | Idempotent transaction keyed by event_id; record every occurrence, count only skipped, preserve finished/stopped/error separately |
+
+Catalogue entries carry `internal_id`, a Track and `is_available`. Interaction rows
+carry internal `user_id`, internal `track_id`, nullable `score` and nonnegative
+`skip_count`. Unrated skipped tracks must be included. Database operations must not
+block asyncio; use parameterized SQL, transactions and foreign keys with agreed
+migrations. Persist outcome UUIDs for idempotency, explicitly handle stopped/error
+statuses and interrupted sessions, and keep encryption keys outside repository data.
+No SQLite, SQLCipher dependency, database file or schema change is included here.
+`InMemoryRepository.outcomes()` is a test/debug history accessor, not a polling API.
+
+### Manual recommendation checks
+
+1. With no saved process feedback, `/recommend` should show up to three `random`
+   results with a cold-start explanation. No playback/connection/queue changes occur.
+2. `/play` a known file A, `/rate 5`, `/stop`, `/recommend`: A should lead popularity
+   ranking (when it is eligible), with an actual positive-rater explanation.
+   `/playrecommended` should start it using the recommendation provider.
+3. While recommendation playback is active, `/playrandom` must request `/stop`.
+   Repeating `/playrecommended` or using it after `/clearqueue` re-enables the same
+   provider/worker. Manual repetitions and 25 manual + 3 automatic caps must remain.
+4. Play A manually and change its score to 1 or 2. After stopping, recommendations
+   must omit A for that user; another real user can have different exclusions.
+5. Queue file B twice manually and a different file next. Skip B once, wait for the
+   next occurrence to start, then skip B again. Future recommended fills must omit
+   B for that user. Stopping/leaving or an FFmpeg error must not count as a skip.
+6. Use another real account to provide an actual positive rating and verify shared
+   popularity with separate personal exclusions. Only the controlling owner can
+   rate/control an active session, in the same voice channel. Test a second guild
+   separately if command deployment is expanded beyond the configured test guild.
+7. Rename/remove a local file and verify fresh recommendations exclude it. Empty,
+   one-file and fully filtered pools must show fewer/no results without fake data.
+8. Restart the application: ratings, skips and history reset, and cold-start random
+   selection returns until new positive ratings are collected.

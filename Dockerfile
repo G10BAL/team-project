@@ -20,6 +20,8 @@ RUN python -m pip install --no-cache-dir -r requirements.txt \
 
 COPY bot ./bot
 COPY recommender ./recommender
+COPY experiments/synthetic.csv ./experiments/synthetic.csv
+COPY database/initial_structure.sql ./database/initial_structure.sql
 COPY database ./database
 
 USER app

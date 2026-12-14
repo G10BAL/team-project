@@ -3,6 +3,10 @@
 A Discord music bot with per-guild local playback and recommendations from
 G10BAL's original models. Python 3.12, discord.py and FFmpeg.
 
+Start with [setup](#local-setup-and-launch), then follow the
+[two-user live demo checklist](docs/demo.md). For offline model comparison, see
+[experiments and dataset instructions](experiments/README.md).
+
 ## Working functionality
 
 - One independent player and queue per guild, controlled by the session owner.
@@ -12,10 +16,9 @@ G10BAL's original models. Python 3.12, discord.py and FFmpeg.
   Automatic selection excludes current, queued and session-removed track IDs.
 - Popularity, Content-Based, Collaborative Filtering and Hybrid recommendations
   using the unmodified [original implementations](recommender/).
-- Explicit ratings, skip feedback, outcome history, catalogue metadata, favourites,
-  onboarding state and generated recommendation lists are **persisted** in SQLite
-  (`bot/sqlite_repository.py`) and survive restarts. Queue and player state remain in
-  memory. No users, ratings or metadata are fabricated at startup.
+- Explicit ratings, skip feedback and outcome history through an async repository
+  interface. **All feedback, ID mappings and queue state are in memory and reset
+  on restart.** No users, ratings or metadata are fabricated at startup.
 - Real embedded artist, genre and tags read with Mutagen when available.
 - A non-root Docker image containing the bot, recommendation package, FFmpeg and
   Opus; Compose mounts music read-only at `/music`.
@@ -27,45 +30,30 @@ checks do not establish live multi-server command deployment.
 
 - [Initial database schema](database/initial_structure.sql) and
   [schema diagram](database/schema.png), imported unchanged with their original
-  Git history, followed by
-  [migration 002](database/migrations/002_runtime_persistence.sql) (real algorithm
-  identifiers, `playback_events`, onboarding, availability, revision counter).
+  Git history. The SQL can be validated independently; the running bot uses
+  `InMemoryRepository`, not this schema.
 - [Original UML sources and rendered diagrams](docs/README.md), preserved as a
   baseline. Their dated implementation descriptions precede this integration;
   the team lead remains responsible for updating the diagrams.
-- [Compose configuration](compose.yaml); the database lives at
-  `/app/data/resonance.db` on the `resonance-data` volume.
+- [Compose configuration](compose.yaml), including reserved `/app/data` storage.
+  The current memory backend does not write a database into that volume.
 
 ## Planned work
 
-SQLCipher encryption and key handling (issue #17), start/end listening-session rows,
-retrying undelivered feedback after a crash, and user-facing commands for favourites
-and onboarding remain open. The repository already provides `add_favourite`,
-`complete_onboarding` and `history`; only the Discord commands are missing.
-
-## Persistence
-
-`bot/database.py` resolves `RESONANCE_DB_PATH` (Docker: `/app/data/resonance.db`;
-local default: `./data/resonance.db`, anchored to the repository rather than the
-working directory), opens the connection with `foreign_keys=ON`, a busy timeout and WAL
-where supported, and applies forward-only migrations, each in one transaction, recorded
-in `schema_migrations`. A database newer than the application is refused.
-
-`SQLiteRepository` runs one serialised connection in a worker thread. Every operation is
-a single transaction that rolls back on failure, SQL is parameterized, and Discord IDs
-are stored only in `users.discord_id`; all other tables and the recommender use the
-internal `users.id`/`tracks.id`. The bot opens it in `setup_hook` and closes it in
-`close()`.
-
-**SQLCipher seam:** `open_connection(path, connect=..., key_setup=...)` takes a DB-API
-`connect` (for example `sqlcipher3.dbapi2.connect`) and a `key_setup` hook that runs
-before any other statement. Key policy belongs to issue #17.
+SQLite persistence and migrations are pending in PR #38. Startup must explicitly
+select the persistent repository and pass the restart check. SQLCipher and key
+handling are separate work (#17).
 
 Live verification of the new recommendation choices, global command deployment,
-persistent experiment/evaluation data and UML updates are still pending. The
+durable application data and UML updates are still pending. The
 existing user-reported live queue test is separate from automated integration tests.
 
 ## Local setup and launch
+
+On a clean second PC, obtain the same project revision and your own local audio
+library; neither `.env` nor music is included in the repository. Stop the bot on
+the first PC before using the same token on the second. Use either this native
+setup or [Docker](#docker), not both at once.
 
 Install Python 3.12, FFmpeg and Opus (`ffmpeg` and `libopus0` on Ubuntu). From the
 repository root, create a virtual environment if needed and install dependencies:
@@ -78,6 +66,11 @@ python -m pip install -r requirements.txt
 
 Create `.env` from `.env.example` **only if it does not already exist**. Set
 `DISCORD_TOKEN` and numeric `DISCORD_GUILD_ID`; never commit the file or token.
+Create a Discord application/bot in the Developer Portal, obtain its bot token,
+and install it into your test server with the `bot` and `applications.commands`
+scopes. Enable Developer Mode in Discord to copy the server ID. Allow View Channel,
+Send Messages, Connect and Speak in the demo channels; users must be allowed to
+use application commands. No privileged intent is enabled by the application.
 Place audio in `music/`, or set `BOT_MUSIC_DIRECTORY` (alternatively `MUSIC_DIR`).
 Discovery uses the configured path, otherwise `/music` if present, otherwise the
 repository's `music/`. Supported extensions: mp3, flac, wav, ogg, m4a and opus.
@@ -100,6 +93,24 @@ The final command starts the real bot; Ctrl+C stops it. The bot needs Connect an
 Speak permissions. In a Stage channel, invite it to speak. `/audiostatus` reports
 voice state and generated Opus frames; neither a frame count nor `is_playing()`
 proves audible Discord delivery. Check client volume/mute and outbound UDP too.
+Confirm the startup log reports slash-command synchronization and login, then run
+`/ping` in the configured server. Missing commands: check the server ID, bot
+installation/scopes and startup errors; commands are not globally synced.
+
+## Restart and backup limits
+
+The running bot uses `InMemoryRepository`, **not SQLite or SQLCipher**. A process
+restart loses user/track ID mappings, ratings, skip counts, outcome history and
+queues. `/stop` releases the session without restarting the process and keeps
+feedback in memory; use it between demo users and model changes.
+
+Before an intentional restart, use `/stop`, wait for its response, then stop the
+process (Ctrl+C or `docker compose stop`). This drains current feedback but does
+not save it to disk. Preserve your music and configuration securely; never publish
+the token. There is no supported feedback export/restore or durable database
+backup today, and the reserved Docker volume cannot restore this memory state.
+See the [restart check and future acceptance criteria](docs/demo.md#restart-check)
+before claiming persistence or encrypted storage.
 
 ## Commands
 
@@ -122,8 +133,10 @@ proves audible Discord delivery. Check client volume/mute and outbound UDP too.
 | `/nowplaying` | Show the current track |
 | `/audiostatus` | Show playback/voice diagnostics and errors |
 
-Only the owner in the bot's voice channel controls an active session. Other users
-can search and inspect it. Owner departure ends the session. Manual requests play
+Only the owner in the bot's voice channel controls an active session, rates tracks
+or previews recommendations. Other users can search and inspect the queue/current
+track. Use `/stop` before another user starts their session. Owner departure ends
+the session. Manual requests play
 before automatic entries, in request order. Repeats of queued/current tracks are
 independent occurrences. The first request for a queued automatic track promotes
 it; later requests create new occurrences. Each counts toward the manual limit.
@@ -168,6 +181,18 @@ and queue generations reject stale work.
 See [QUEUE_PLAYBACK.md](QUEUE_PLAYBACK.md) for storage/TrackProvider contracts,
 lifecycle details and manual recommendation checks, and
 [LOCAL_PLAYBACK.md](LOCAL_PLAYBACK.md) for playback notes.
+
+## Offline model comparison
+
+From the repository root with dependencies installed:
+
+```bash
+python -m recommender.evaluate --dataset experiments/synthetic.csv --output experiments/experiments_report.csv --seed 42
+```
+
+See [experiments/README.md](experiments/README.md) for dataset format, split,
+metrics and limitations. This is an offline comparison, not a live Discord test
+or an export of the bot's temporary feedback.
 
 ## Docker
 

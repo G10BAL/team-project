@@ -12,6 +12,10 @@ class AudioMetadata:
     artist: str | None = None
     genre: str | None = None
     tags: str | None = None
+    # Stored by the repository; filled in by the metadata extraction (not part of tag reading yet).
+    album: str | None = None
+    duration_seconds: int | None = None
+    file_hash: str | None = None  # SHA-256, 64 lowercase hex characters
 
 
 class AudioMetadataReader:

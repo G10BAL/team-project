@@ -30,19 +30,25 @@ checks do not establish live multi-server command deployment.
 
 - [Initial database schema](database/initial_structure.sql) and
   [schema diagram](database/schema.png), imported unchanged with their original
-  Git history. The SQL can be validated independently; the running bot uses
-  `InMemoryRepository`, not this schema.
+  Git history, followed by migrations
+  [002](database/migrations/002_runtime_persistence.sql) (real algorithm identifiers,
+  `playback_events`, onboarding, availability, revision counter) and
+  [003](database/migrations/003_catalogue_fields.sql) (album and SHA-256 file hash).
+  `SQLiteRepository` and `create_repository()` implement them, but the running bot
+  still uses `InMemoryRepository` until `bot/main.py` is switched (see Persistence).
 - [Original UML sources and rendered diagrams](docs/README.md), preserved as a
   baseline. Their dated implementation descriptions precede this integration;
   the team lead remains responsible for updating the diagrams.
-- [Compose configuration](compose.yaml), including reserved `/app/data` storage.
-  The current memory backend does not write a database into that volume.
+- [Compose configuration](compose.yaml), including `/app/data` storage. The running bot
+  does not write a database into that volume until it uses `create_repository()`.
 
 ## Planned work
 
-SQLite persistence and migrations are pending in PR #38. Startup must explicitly
-select the persistent repository and pass the restart check. SQLCipher and key
-handling are separate work (#17).
+The SQLite/SQLCipher repository, migrations and key handling are implemented in PR #38
+and tested (see Persistence). Still pending: switching `bot/main.py` to
+`create_repository()` (rondekollen), agreeing the SQLCipher dependency for the Docker
+image with G10BAL, metadata extraction for the new catalogue fields, and the restart
+check below. Until then the bot does not persist anything.
 
 Live verification of the new recommendation choices, global command deployment,
 durable application data and UML updates are still pending. The
@@ -96,6 +102,44 @@ proves audible Discord delivery. Check client volume/mute and outbound UDP too.
 Confirm the startup log reports slash-command synchronization and login, then run
 `/ping` in the configured server. Missing commands: check the server ID, bot
 installation/scopes and startup errors; commands are not globally synced.
+
+## Persistence
+
+`bot/database.py` resolves `RESONANCE_DB_PATH` (Docker: `/app/data/resonance.db`;
+local default: `./data/resonance.db`, anchored to the repository rather than the
+working directory), opens the connection with `foreign_keys=ON`, a busy timeout and WAL
+where supported, and applies forward-only migrations, each in one transaction, recorded
+in `schema_migrations`. A database newer than the application is refused.
+
+`SQLiteRepository` runs one serialised connection in a worker thread. Every operation is
+a single transaction that rolls back on failure, SQL is parameterized, and Discord IDs
+are stored only in `users.discord_id` (TEXT; `int` in Python); all other tables and the
+recommender use the internal `users.id`/`tracks.id`. `Track.track_id` stays the relative
+path, while `Track.database_id` and `CatalogueTrack.internal_id` are the numeric
+`tracks.id`. `event_id` makes outcome delivery idempotent; statuses are `finished`,
+`skipped`, `stopped`, `error` and only `skipped` increases the skip count. Algorithm
+names are `popularity`, `content_based`, `collaborative`, `hybrid` and `random`.
+
+### Encryption (SQLCipher, issue #17)
+
+`create_repository()` in `bot/sqlite_repository.py` returns a `SQLiteRepository` configured
+from `RESONANCE_DB_PATH` and `RESONANCE_DB_KEY`, using the `sqlcipher3` driver through the
+existing `connect`/`key_setup` parameters of `open_connection()`. It opens nothing itself;
+`await repository.open()` and `close()` work as before.
+
+Startup fails with an error and **never falls back to plain SQLite** when:
+- `RESONANCE_DB_KEY` is missing or blank (`DatabaseConfigurationError`, raised by `create_repository()`);
+- the `sqlcipher3` driver is not installed, or the driver is not SQLCipher (`DatabaseConfigurationError`);
+- the key is wrong, or the file is a plaintext SQLite database (`DatabaseKeyError`, raised by `open()`).
+
+The key is never logged or included in error messages. Keep it only in the local `.env`
+(ignored by Git) and back it up; a lost key cannot be recovered. A pre-existing plaintext
+database is refused, not converted. `SQLiteRepository(path)` without a key still exists for
+tests; production wiring in `bot/main.py` must use `create_repository()`.
+
+`sqlcipher3` is not in `requirements.txt` yet; the Docker dependency (wheel or system
+library) needs to be agreed with G10BAL. Tests against the real driver run when it is
+installed (`RESONANCE_REQUIRE_SQLCIPHER=1` turns a missing driver into a failure for CI).
 
 ## Restart and backup limits
 

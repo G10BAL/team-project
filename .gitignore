@@ -19,6 +19,8 @@ venv/
 *.db
 *.sqlite
 *.sqlite3
+*.db-wal
+*.db-shm
 music/
 data/
 

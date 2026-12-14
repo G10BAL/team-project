@@ -9,7 +9,7 @@ import logging
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 LOG = logging.getLogger(__name__)
 
@@ -18,20 +18,29 @@ DATABASE_DIRECTORY = Path(__file__).resolve().parent.parent / "database"
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, "initial_structure.sql"),
     (2, "migrations/002_runtime_persistence.sql"),
+    (3, "migrations/003_catalogue_fields.sql"),
 )
 BUSY_TIMEOUT_MS = 5000
+
+class DatabaseConfigurationError(RuntimeError):
+    """The encrypted database cannot be opened as configured; there is no plain-SQLite fallback."""
+
+
+class DatabaseKeyError(DatabaseConfigurationError):
+    """The key does not unlock the database file."""
+
 
 Connection = Any  # sqlite3.Connection or a SQLCipher-compatible equivalent
 ConnectFunction = Callable[..., Connection]
 KeySetup = Callable[[Connection], None]
 
 
-def database_path() -> Path:
+def database_path(environ: Mapping[str, str] | None = None) -> Path:
     """RESONANCE_DB_PATH (``/app/data/resonance.db`` in Docker), else ``<repo>/data/resonance.db``.
 
     The default is anchored to the repository, never to the current working directory.
     """
-    configured = os.getenv("RESONANCE_DB_PATH")
+    configured = (os.environ if environ is None else environ).get("RESONANCE_DB_PATH")
     if configured:
         return Path(configured).expanduser().resolve()
     return Path(__file__).resolve().parent.parent / "data" / "resonance.db"
@@ -86,3 +95,50 @@ def migrate(connection: Connection) -> list[int]:
     if unknown:
         raise RuntimeError(f"Database has newer migrations than this build: {sorted(unknown)}")
     return newly_applied
+
+
+# ---- SQLCipher ----------------------------------------------------------------------------
+
+def database_key(environ: Mapping[str, str] | None = None) -> str:
+    """Return RESONANCE_DB_KEY or fail; the value is never logged or placed in messages."""
+    key = (os.environ if environ is None else environ).get("RESONANCE_DB_KEY")
+    if not key or not key.strip():
+        raise DatabaseConfigurationError(
+            "RESONANCE_DB_KEY is not set; refusing to open the database without encryption")
+    if "\x00" in key:
+        raise DatabaseConfigurationError("RESONANCE_DB_KEY must not contain NUL characters")
+    return key
+
+
+def load_sqlcipher_driver() -> Any:
+    """Import the SQLCipher DB-API module (``sqlcipher3``); never substitutes plain sqlite3."""
+    try:
+        from sqlcipher3 import dbapi2
+    except ImportError:
+        raise DatabaseConfigurationError(
+            "The SQLCipher driver 'sqlcipher3' is not installed; refusing to fall back to plain SQLite"
+        ) from None
+    return dbapi2
+
+
+def sqlcipher_key_setup(key: str) -> KeySetup:
+    """Build the ``key_setup`` hook: apply the key, prove SQLCipher is active, prove the key fits."""
+    # PRAGMA key does not accept bound parameters, so the value is embedded as an SQL string
+    # literal with quotes doubled. It is never logged and exceptions are raised without context.
+    literal = "'" + key.replace("'", "''") + "'"
+
+    def setup(connection: Connection) -> None:
+        try:
+            connection.execute(f"PRAGMA key = {literal}")
+            if not connection.execute("PRAGMA cipher_version").fetchone():
+                raise DatabaseConfigurationError(
+                    "The configured database driver is not SQLCipher; refusing to open without encryption")
+            connection.execute("SELECT count(*) FROM sqlite_master").fetchone()  # fails on a wrong key
+        except DatabaseConfigurationError:
+            raise
+        except Exception:
+            raise DatabaseKeyError(
+                "Unable to unlock the database: RESONANCE_DB_KEY is wrong, or the file is not an "
+                "encrypted SQLCipher database") from None
+
+    return setup

@@ -121,7 +121,7 @@ class InitializationTests(SQLiteTestCase):
 
     async def test_failed_migration_rolls_back_and_is_not_recorded(self):
         broken = Path(self.temp.name) / "broken.sql"
-        broken.write_text("CREATE TABLE half_done (id INTEGER);\nTHIS IS NOT SQL;")
+        broken.write_text("CREATE TABLE half_done (id INTEGER);\nTHIS IS NOT SQL;", encoding="utf-8")
         connection = database.open_connection(self.path)
         try:
             with patch.object(database, "MIGRATIONS", ((1, str(broken)),)), \
@@ -407,6 +407,194 @@ class PersistenceAcrossRestartTests(SQLiteTestCase):
                 result = await RecommendationTrackProvider(repo).get_recommendations(DISCORD_ID, 3, set())
             self.assertEqual(len(result), 1)
             self.assertIsNone(result[0].track.recommendation_list_id)
+
+
+HASH_A = "a" * 64
+HASH_B = "0123456789abcdef" * 4
+
+
+class CatalogueFieldTests(SQLiteTestCase):
+    async def test_extended_catalogue_fields_are_stored_and_returned(self):
+        repo = await self.open()
+        meta = AudioMetadata("art", "jazz", "calm", album="Blue", duration_seconds=215, file_hash=HASH_A)
+        await repo.sync_catalogue([self.a], metadata={self.a.track_id: meta})
+        (entry,) = (await repo.snapshot()).tracks
+        self.assertEqual(entry.metadata, meta)
+        self.assertTrue(entry.is_available)
+        self.assertEqual(self.raw("SELECT album, duration_seconds, file_hash FROM tracks"),
+                         [("Blue", 215, HASH_A)])
+
+    async def test_changed_fields_bump_revision_and_unchanged_fields_do_not(self):
+        repo = await self.open()
+        meta = AudioMetadata(album="Blue", duration_seconds=215, file_hash=HASH_A)
+        await repo.sync_catalogue([self.a], metadata={self.a.track_id: meta})
+        base = await repo.revision()
+        await repo.sync_catalogue([self.a], metadata={self.a.track_id: meta})
+        self.assertEqual(await repo.revision(), base)
+        await repo.sync_catalogue([self.a], metadata={
+            self.a.track_id: AudioMetadata(album="Blue", duration_seconds=215, file_hash=HASH_B)})
+        self.assertGreater(await repo.revision(), base)
+        self.assertEqual(self.raw("SELECT file_hash FROM tracks"), [(HASH_B,)])
+
+    async def test_sync_without_metadata_keeps_stored_fields(self):
+        repo = await self.open()
+        meta = AudioMetadata("art", album="Blue", duration_seconds=10, file_hash=HASH_A)
+        await repo.sync_catalogue([self.a], metadata={self.a.track_id: meta})
+        await repo.sync_catalogue([self.a])
+        (entry,) = (await repo.snapshot()).tracks
+        self.assertEqual(entry.metadata, meta)
+
+    async def test_malformed_fields_are_rejected_and_roll_back_the_whole_sync(self):
+        repo = await self.open()
+        good = AudioMetadata(album="ok", duration_seconds=5, file_hash=HASH_A)
+        for bad in (AudioMetadata(duration_seconds=0), AudioMetadata(duration_seconds=-3),
+                    AudioMetadata(duration_seconds=1.5), AudioMetadata(duration_seconds=True),
+                    AudioMetadata(file_hash="A" * 64), AudioMetadata(file_hash="abc"),
+                    AudioMetadata(file_hash="g" * 64)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await repo.sync_catalogue([self.a, self.b], metadata={
+                    self.a.track_id: good, self.b.track_id: bad})
+        self.assertEqual(self.raw("SELECT count(*) FROM tracks"), [(0,)])
+        self.assertEqual(await repo.revision(), 0)
+
+    async def test_database_constraints_also_reject_malformed_hash(self):
+        repo = await self.open()
+        with self.assertRaises(sqlite3.IntegrityError):
+            repo._connection.execute("INSERT INTO tracks (title, file_path, file_hash) VALUES ('t', 'x', 'XYZ')")
+
+    async def test_availability_flag_is_kept_in_the_snapshot(self):
+        repo = await self.open()
+        await repo.sync_catalogue([self.a, self.b])
+        await repo.sync_catalogue([self.b])
+        flags = {e.track.track_id: e.is_available for e in (await repo.snapshot()).tracks}
+        self.assertEqual(flags, {self.a.track_id: False, self.b.track_id: True})
+
+    async def test_version_two_database_upgrades_to_catalogue_fields_without_data_loss(self):
+        connection = database.open_connection(self.path)
+        with patch.object(database, "MIGRATIONS", database.MIGRATIONS[:2]):
+            database.migrate(connection)
+        connection.executescript("""
+            INSERT INTO tracks (id, title, artist, file_path, duration_seconds) VALUES (4, 't', 'art', 'a.mp3', 90);
+            INSERT INTO users (id, discord_id, pseudonym_id) VALUES (1, '111', 'P1');
+            INSERT INTO ratings (user_id, track_id, score) VALUES (1, 4, 3);
+        """)
+        connection.close()
+        await self.open()
+        self.assertEqual(self.raw("SELECT id, artist, duration_seconds, album, file_hash, is_available FROM tracks"),
+                         [(4, "art", 90, None, None, 1)])
+        self.assertEqual(self.raw("SELECT score FROM ratings"), [(3,)])
+        self.assertEqual([row[0] for row in self.raw("SELECT version FROM schema_migrations ORDER BY 1")], [1, 2, 3])
+
+
+class IdentifierAndStatusTests(SQLiteTestCase):
+    async def test_track_identifiers_path_stays_track_id_and_numeric_id_is_database_id(self):
+        repo = await self.open()
+        await repo.sync_catalogue([self.a, self.b])
+        entries = (await repo.snapshot()).tracks
+        for entry in entries:
+            self.assertIsInstance(entry.internal_id, int)
+            self.assertEqual(entry.track.database_id, entry.internal_id)
+            self.assertIsInstance(entry.track.track_id, str)
+        self.assertEqual({e.track.track_id for e in entries}, {"nested/a.mp3", "b.mp3"})
+        self.assertEqual(self.raw("SELECT id, file_path FROM tracks ORDER BY id"),
+                         [(e.internal_id, e.track.track_id) for e in entries])
+
+    async def test_discord_id_is_int_in_python_and_text_in_the_database(self):
+        repo = await self.open()
+        uid = await repo.get_or_create_user(DISCORD_ID)
+        self.assertIsInstance(uid, int)
+        self.assertEqual(self.raw("SELECT typeof(discord_id), discord_id FROM users"),
+                         [("text", str(DISCORD_ID))])
+        self.assertNotEqual(uid, DISCORD_ID)
+
+    async def test_only_skipped_increments_skip_count(self):
+        repo = await self.open()
+        for status in ("finished", "stopped", "error"):
+            await repo.record_outcome(Outcome(111, self.a, status, 5))
+        self.assertEqual((await repo.snapshot()).interactions, ())
+        await repo.record_outcome(Outcome(111, self.a, "skipped", 1))
+        (row,) = (await repo.snapshot()).interactions
+        self.assertEqual(row.skip_count, 1)
+        self.assertEqual(self.raw("SELECT status FROM playback_events ORDER BY id"),
+                         [("finished",), ("stopped",), ("error",), ("skipped",)])
+
+    async def test_unknown_status_is_rejected_and_rolled_back(self):
+        repo = await self.open()
+        with self.assertRaises(sqlite3.IntegrityError):
+            await repo.record_outcome(Outcome(111, self.a, "paused", 5))
+        for table in ("users", "tracks", "playback_events"):
+            self.assertEqual(self.raw(f"SELECT count(*) FROM {table}"), [(0,)], table)
+
+    async def test_event_id_is_unique_per_playback(self):
+        repo = await self.open()
+        event = Outcome(111, self.a, "skipped", 1)
+        await repo.record_outcome(event)
+        await repo.record_outcome(event)
+        self.assertEqual(self.raw("SELECT count(*) FROM playback_events"), [(1,)])
+        with self.assertRaises(sqlite3.IntegrityError):
+            repo._connection.execute(
+                "INSERT INTO playback_events (event_id, user_id, track_id, status) VALUES (?, 1, 1, 'skipped')",
+                (event.event_id,))
+
+    async def test_algorithm_names_are_validated(self):
+        repo = await self.open()
+        for name in ("popularity", "content_based", "collaborative", "hybrid"):
+            self.assertIsInstance(await repo.save_recommendation_list(111, name, [self.a]), int)
+        random_fallback = Track("b.mp3", self.b.path, "b", algorithm="random", fallback_reason="cold start")
+        self.assertIsInstance(await repo.save_recommendation_list(111, "hybrid", [random_fallback]), int)
+        for bad in ("baseline", "tfidf", "", "Popularity"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                await repo.save_recommendation_list(111, bad, [self.a])
+        with self.assertRaises(ValueError):
+            await repo.save_recommendation_list(111, "hybrid", [Track("c.mp3", self.b.path, "c", algorithm="bogus")])
+        self.assertEqual(self.raw("SELECT algorithm, requested_algorithm FROM recommendation_lists ORDER BY id"),
+                         [("popularity", "popularity"), ("content_based", "content_based"),
+                          ("collaborative", "collaborative"), ("hybrid", "hybrid"), ("random", "hybrid")])
+
+
+class UserIsolationTests(SQLiteTestCase):
+    async def test_two_users_never_see_each_others_data(self):
+        repo = await self.open()
+        await repo.sync_catalogue([self.a, self.b])
+        one, two = 111, 222
+        await repo.save_rating(one, self.a, 5)
+        await repo.save_rating(two, self.a, 1)
+        await repo.record_outcome(Outcome(one, self.b, "skipped", 1))
+        await repo.record_outcome(Outcome(two, self.a, "finished", 99))
+        await repo.add_favourite(one, self.a)
+        await repo.complete_onboarding(two, ["jazz"])
+        await repo.save_recommendation_list(one, "popularity", [self.a])
+
+        self.assertEqual(await repo.favourites(one), (self.a.track_id,))
+        self.assertEqual(await repo.favourites(two), ())
+        self.assertEqual([h.track_id for h in await repo.history(one)], [self.b.track_id])
+        self.assertEqual([h.status for h in await repo.history(two)], ["finished"])
+        self.assertEqual((await repo.get_onboarding(one)).status, "pending")
+        self.assertEqual((await repo.get_onboarding(two)).genres, ("jazz",))
+        uid1, uid2 = await repo.get_or_create_user(one), await repo.get_or_create_user(two)
+        by_user = {}
+        for row in (await repo.snapshot()).interactions:
+            by_user.setdefault(row.user_id, {})[row.track_id] = (row.score, row.skip_count)
+        ids = {e.track.track_id: e.internal_id for e in (await repo.snapshot()).tracks}
+        self.assertEqual(by_user[uid1], {ids["nested/a.mp3"]: (5, 0), ids["b.mp3"]: (None, 1)})
+        self.assertEqual(by_user[uid2], {ids["nested/a.mp3"]: (1, 0)})
+        self.assertEqual(self.raw("SELECT user_id FROM recommendation_lists"), [(uid1,)])
+
+    async def test_changing_one_users_rating_does_not_touch_the_other(self):
+        repo = await self.open()
+        await repo.save_rating(111, self.a, 5)
+        await repo.save_rating(222, self.a, 2)
+        await repo.save_rating(111, self.a, 3)
+        ratings = {r[0]: r[1] for r in self.raw(
+            "SELECT u.discord_id, r.score FROM ratings r JOIN users u ON u.id = r.user_id")}
+        self.assertEqual(ratings, {"111": 3, "222": 2})
+
+    async def test_deleting_one_user_leaves_the_other_intact(self):
+        repo = await self.open()
+        await repo.save_rating(111, self.a, 5)
+        await repo.save_rating(222, self.a, 2)
+        repo._connection.execute("DELETE FROM users WHERE discord_id = '111'")
+        self.assertEqual(self.raw("SELECT score FROM ratings"), [(2,)])
 
 
 if __name__ == "__main__":

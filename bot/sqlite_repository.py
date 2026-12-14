@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+import re
 import secrets
 import threading
 from dataclasses import dataclass
@@ -16,7 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from bot.audio_metadata import AudioMetadata
-from bot.database import ConnectFunction, Connection, KeySetup, migrate, open_connection
+from bot.database import (ConnectFunction, Connection, KeySetup, database_key, database_path,
+                          load_sqlcipher_driver, migrate, open_connection, sqlcipher_key_setup)
 from bot.library import music_directory
 from bot.queue import Track
 from bot.repository import CatalogueTrack, Interaction, RepositorySnapshot
@@ -25,6 +27,10 @@ if TYPE_CHECKING:
     from bot.player import PlaybackOutcome
 
 LOG = logging.getLogger(__name__)
+
+# Agreed identifiers. "random" is the cold-start/fallback result, never a requested algorithm.
+ALGORITHMS = frozenset({"popularity", "content_based", "collaborative", "hybrid", "random"})
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True)
@@ -49,6 +55,17 @@ def _discord_id(value: object) -> int:
     return value
 
 
+def _validated_metadata(meta: AudioMetadata) -> AudioMetadata:
+    """Reject malformed catalogue fields before they reach SQL (the whole sync then rolls back)."""
+    duration = meta.duration_seconds
+    if duration is not None and (type(duration) is not int or duration <= 0):
+        raise ValueError("duration_seconds must be a positive integer or None")
+    if meta.file_hash is not None and (not isinstance(meta.file_hash, str)
+                                       or not _SHA256.fullmatch(meta.file_hash)):
+        raise ValueError("file_hash must be a SHA-256 hex digest (64 lowercase hex characters)")
+    return meta
+
+
 class SQLiteRepository:
     """Durable repository; call ``await open()`` at startup and ``await close()`` at shutdown."""
 
@@ -61,6 +78,9 @@ class SQLiteRepository:
         self._key_setup = key_setup
         self._lock = threading.Lock()
         self._connection: Connection | None = None
+
+    def __repr__(self) -> str:  # never includes the key or the connection hooks
+        return f"SQLiteRepository(path={str(self._path)!r}, open={self._connection is not None})"
 
     # ---- lifecycle -------------------------------------------------------------------
 
@@ -164,24 +184,29 @@ class SQLiteRepository:
         def work(connection: Connection) -> None:
             changed = False
             for track_id, track in available.items():
-                meta = (metadata.get(track_id, AudioMetadata()) if metadata is not None else None)
+                meta = (_validated_metadata(metadata.get(track_id, AudioMetadata()))
+                        if metadata is not None else None)
                 row = connection.execute(
-                    "SELECT id, title, artist, genre, tags, is_available FROM tracks WHERE file_path = ?",
-                    (track_id,)).fetchone()
+                    "SELECT id, title, artist, genre, tags, album, duration_seconds, file_hash, is_available"
+                    " FROM tracks WHERE file_path = ?", (track_id,)).fetchone()
                 if row is None:
                     meta = meta or AudioMetadata()
                     connection.execute(
-                        "INSERT INTO tracks (title, artist, genre, tags, file_path, is_available)"
-                        " VALUES (?, ?, ?, ?, ?, 1)",
-                        (track.title, meta.artist, meta.genre, meta.tags, track_id))
+                        "INSERT INTO tracks (title, artist, genre, tags, album, duration_seconds, file_hash,"
+                        " file_path, is_available) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
+                        (track.title, meta.artist, meta.genre, meta.tags, meta.album,
+                         meta.duration_seconds, meta.file_hash, track_id))
                     changed = True
                     continue
+                # Without a metadata mapping the stored values are kept as they are.
                 new = (track.title,
-                       *((meta.artist, meta.genre, meta.tags) if meta is not None else row[2:5]), 1)
+                       *((meta.artist, meta.genre, meta.tags, meta.album, meta.duration_seconds,
+                          meta.file_hash) if meta is not None else row[2:8]), 1)
                 if tuple(row[1:]) != new:
                     connection.execute(
-                        "UPDATE tracks SET title = ?, artist = ?, genre = ?, tags = ?, is_available = ?"
-                        " WHERE id = ?", (*new, row[0]))
+                        "UPDATE tracks SET title = ?, artist = ?, genre = ?, tags = ?, album = ?,"
+                        " duration_seconds = ?, file_hash = ?, is_available = ? WHERE id = ?",
+                        (*new, row[0]))
                     changed = True
             for row_id, file_path in connection.execute(
                     "SELECT id, file_path FROM tracks WHERE is_available = 1").fetchall():
@@ -204,11 +229,12 @@ class SQLiteRepository:
             revision = connection.execute(
                 "SELECT revision FROM repository_state WHERE id = 1").fetchone()[0]
             tracks = tuple(
-                CatalogueTrack(row[0], Track(row[1], root / row[1], row[2]), bool(row[6]),
-                               AudioMetadata(row[3], row[4], row[5]))
+                # internal_id and Track.database_id are the numeric tracks.id; track_id stays the path.
+                CatalogueTrack(row[0], Track(row[1], root / row[1], row[2], database_id=row[0]),
+                               bool(row[9]), AudioMetadata(row[3], row[4], row[5], row[6], row[7], row[8]))
                 for row in connection.execute(
-                    "SELECT id, file_path, title, artist, genre, tags, is_available"
-                    " FROM tracks ORDER BY id"))
+                    "SELECT id, file_path, title, artist, genre, tags, album, duration_seconds, file_hash,"
+                    " is_available FROM tracks ORDER BY id"))
             interactions = tuple(
                 Interaction(row[0], row[1], row[2], row[3])
                 for row in connection.execute(
@@ -271,6 +297,10 @@ class SQLiteRepository:
         discord_user_id = _discord_id(discord_user_id)
         if not tracks:
             return None
+        used = tracks[0].algorithm or requested_algorithm
+        for name in (requested_algorithm, used):
+            if name not in ALGORITHMS:
+                raise ValueError(f"Unknown algorithm: {name!r}")
 
         def work(connection: Connection) -> int:
             user_id = self._user(connection, discord_user_id)
@@ -278,8 +308,7 @@ class SQLiteRepository:
             list_id = connection.execute(
                 """INSERT INTO recommendation_lists (user_id, algorithm, requested_algorithm, fallback_reason)
                    VALUES (?, ?, ?, ?)""",
-                (user_id, first.algorithm or requested_algorithm, requested_algorithm,
-                 first.fallback_reason)).lastrowid
+                (user_id, used, requested_algorithm, first.fallback_reason)).lastrowid
             seen: set[int] = set()
             for track in tracks:
                 track_id = self._track(connection, track)
@@ -363,3 +392,16 @@ class SQLiteRepository:
                    WHERE u.discord_id = ? ORDER BY e.id DESC LIMIT ?""", (str(discord_user_id), limit)))
 
         return await self._run(work)
+
+
+def create_repository(*, environ: Mapping[str, str] | None = None) -> SQLiteRepository:
+    """Build the encrypted repository from RESONANCE_DB_PATH and RESONANCE_DB_KEY.
+
+    Fails immediately (``DatabaseConfigurationError``) when the key or the SQLCipher driver is
+    missing; ``await repository.open()`` fails with ``DatabaseKeyError`` on a wrong key. There is
+    deliberately no fallback to plain SQLite. Nothing is opened or created here.
+    """
+    key = database_key(environ)
+    driver = load_sqlcipher_driver()
+    return SQLiteRepository(database_path(environ), connect=driver.connect,
+                            key_setup=sqlcipher_key_setup(key))

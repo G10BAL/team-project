@@ -8,6 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from bot.catalogue import CatalogueScanner
 from bot.library import find_tracks, music_directory
 from bot.local_search import AmbiguousTrack, LocalTrackSearch, readable_file, selection_value
 from bot.player import MusicPlayer
@@ -40,12 +41,19 @@ def voice_issue(voice: discord.VoiceClient) -> str | None:
     return None
 
 
-def register_music_commands(bot: commands.Bot, repository: DataRepository | None = None) -> None:
+def register_music_commands(bot: commands.Bot, repository: DataRepository | None = None):
     repository = repository if repository is not None else InMemoryRepository()
     players: dict[int, MusicPlayer] = {}
     locks: dict[int, asyncio.Lock] = {}
     local_search = LocalTrackSearch()
     queue_epochs: dict[int, int] = {}
+    scanner = CatalogueScanner(repository)
+    closing = False
+
+    async def record_outcome(outcome):
+        await repository.record_outcome(outcome)
+        if outcome.status == "error" and not await asyncio.to_thread(readable_file, outcome.track.path):
+            await scanner.scan()
 
     def guild_lock(guild_id: int) -> asyncio.Lock:
         return locks.setdefault(guild_id, asyncio.Lock())
@@ -78,6 +86,9 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                                requested_mode: str = "random",
                                requested_algorithm: str = "popularity") -> None:
         async with guild_lock(interaction.guild.id):
+            if closing:
+                await interaction.followup.send("The bot is shutting down.", ephemeral=True)
+                return
             if requested_mode == "recommendation" and requested_algorithm not in ALGORITHM_LABELS:
                 await interaction.followup.send("Unknown recommendation algorithm.", ephemeral=True)
                 return
@@ -163,7 +174,7 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                 provider = (RecommendationTrackProvider(repository, algorithm=requested_algorithm)
                             if requested_mode == "recommendation" else None)
                 player = MusicPlayer(voice, interaction.channel, interaction.user.id, provider,
-                                     on_outcome=repository.record_outcome, mode=requested_mode)
+                                     on_outcome=record_outcome, mode=requested_mode)
             if requested is not None:
                 try:
                     position = player.enqueue_manual(requested)
@@ -204,7 +215,7 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
         await interaction.response.defer()
         await start_or_enqueue(interaction, requested_mode="recommendation", requested_algorithm=algorithm)
 
-    @bot.tree.command(name="rate", description="Rate the current track from 1 to 5 (temporary storage)")
+    @bot.tree.command(name="rate", description="Rate the current track from 1 to 5")
     @app_commands.guild_only()
     async def rate(interaction: discord.Interaction, score: app_commands.Range[int, 1, 5]) -> None:
         await interaction.response.defer(ephemeral=True)
@@ -338,6 +349,89 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                    + "\n".join(f"- {track_label(t)}" for t in tracks)) if tracks else "No available tracks match."
         await interaction.followup.send(
             message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    @bot.tree.command(name="scan", description="Refresh the local music catalogue")
+    @app_commands.guild_only()
+    async def scan(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            result = await scanner.scan()
+            await interaction.followup.send(
+                f"Catalogue updated: {result.available} available, {result.new} new, "
+                f"{result.updated} updated, {result.unavailable} unavailable.", ephemeral=True)
+        except Exception:
+            LOG.exception("Catalogue scan failed")
+            await interaction.followup.send("Catalogue scan failed. Check the music directory.", ephemeral=True)
+
+    @bot.tree.command(name="profile", description="Show your own listening profile")
+    @app_commands.guild_only()
+    async def profile(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            uid = await repository.get_or_create_user(interaction.user.id)
+            snapshot = await repository.snapshot()
+            rows = [row for row in snapshot.interactions if row.user_id == uid]
+            favourites = await repository.favourites(interaction.user.id)
+            text = (f"Your profile: {sum(row.score is not None for row in rows)} rated tracks, "
+                    f"{sum(row.skip_count for row in rows)} skips, {len(favourites)} favourites.")
+            await interaction.followup.send(text, ephemeral=True)
+        except Exception:
+            LOG.exception("Profile lookup failed")
+            await interaction.followup.send("Profile unavailable.", ephemeral=True)
+
+    @bot.tree.command(name="history", description="Show your latest playback outcomes")
+    @app_commands.guild_only()
+    async def history(interaction: discord.Interaction) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            entries = await repository.history(interaction.user.id, limit=10)
+            lines = [f"{discord.utils.escape_markdown(e.track_id)[:100]} — {e.status}, "
+                     f"{e.listened_seconds:.1f}s" for e in entries]
+            await interaction.followup.send(
+                ("Your recent playback:\n" + "\n".join(lines)) if lines else "No listening history yet.",
+                ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            LOG.exception("History lookup failed")
+            await interaction.followup.send("History unavailable.", ephemeral=True)
+
+    @bot.tree.command(name="fav", description="Add, remove or list your favourites")
+    @app_commands.choices(action=[app_commands.Choice(name=x.capitalize(), value=x)
+                                 for x in ("add", "remove", "list")])
+    @app_commands.guild_only()
+    async def fav(interaction: discord.Interaction, action: str = "list", track: str = "") -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            uid = interaction.user.id
+            if action == "list":
+                names = await repository.favourites(uid)
+                message = ("Your favourites:\n" + "\n".join(
+                    discord.utils.escape_markdown(name)[:120] for name in names[:10])
+                    if names else "No favourites yet.")
+            elif action in ("add", "remove"):
+                if not track.strip():
+                    await interaction.followup.send("Specify a track from /search.", ephemeral=True)
+                    return
+                if action == "remove" and track in await repository.favourites(uid):
+                    # An unavailable favourite must still be removable by its relative ID.
+                    entry = next((e.track for e in (await repository.snapshot()).tracks
+                                  if e.track.track_id == track), None)
+                    if entry is None:
+                        raise ValueError("Favourite not found.")
+                else:
+                    entry = await local_search.resolve(track)
+                if action == "add":
+                    await repository.add_favourite(uid, entry)
+                else:
+                    await repository.remove_favourite(uid, entry)
+                message = f"Favourite {action}: {track_label(entry)}."
+            else:
+                raise ValueError("Unknown action.")
+            await interaction.followup.send(message, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+        except ValueError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+        except Exception:
+            LOG.exception("Favourite operation failed")
+            await interaction.followup.send("Favourite operation failed.", ephemeral=True)
 
     async def control(interaction: discord.Interaction, action: str,
                       success: str, failure: str) -> None:
@@ -549,3 +643,15 @@ def register_music_commands(bot: commands.Bot, repository: DataRepository | None
                 players.pop(member.guild.id, None)
 
     bot.add_listener(on_voice_state_update, "on_voice_state_update")
+
+    async def shutdown_music() -> None:
+        nonlocal closing
+        closing = True
+        async def shutdown_guild(guild_id: int) -> None:
+            async with guild_lock(guild_id):
+                player = players.pop(guild_id, None)
+                if player is not None:
+                    await player.stop()
+        await asyncio.gather(*(shutdown_guild(guild_id) for guild_id in tuple(locks)))
+
+    return shutdown_music

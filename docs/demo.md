@@ -2,7 +2,8 @@
 
 Use the [root setup guide](../README.md#local-setup-and-launch) on the demo PC.
 This checklist is a rehearsal procedure, not evidence that live tests have passed.
-Database integration #38 remains pending; all bot feedback is currently in memory.
+The MVP uses an encrypted SQLCipher repository. Use a separate, fresh demo database
+and keep its key unchanged throughout this checklist; never delete existing user data.
 
 ## Prepare
 
@@ -27,15 +28,15 @@ Database integration #38 remains pending; all bot feedback is currently in memor
 Set real embedded genre tags with an audio tag editor; filenames and folders
 do not supply genre. Leave artist/tags empty or use distinct artists so shared
 genre is the intended content evidence. Untagged audio supplies no content
-evidence. The bot reads artist/genre/tags, but displays file stems as titles.
+evidence. Full catalogue scans read embedded metadata; manual search still uses file stems
+and relative paths.
 
-Do not restart between seeding and recommendation checks. `/stop` retains
-feedback in the current process. The owner alone can rate the current track;
+Run `/scan` before seeding. `/stop` retains persistent feedback. The owner alone can rate the current track;
 two listeners cannot both rate it in one owner's session.
 
 ## 1. Cold start and playback
 
-- [ ] Start with a fresh process and no ratings. Alice joins voice and runs
+- [ ] Start with a new demo database and no ratings. Alice joins voice and runs
   `/recommend` for each choice: Popularity, Content-Based, Collaborative Filtering,
   Hybrid. Save each response: requested choice, actual algorithm and explanation.
   With this nonempty unrated library, expect actual `random` after exclusions;
@@ -105,28 +106,21 @@ Stops and playback errors do not count as skips.
 
 ## Restart check
 
-Run this last: it destroys the seeded feedback with the current backend.
+1. Save screenshots of both accounts' ratings, exclusions, recommendation labels,
+   `/profile`, `/history`, `/fav action:list` and queue. Record the revision and runtime;
+   never capture the token or encryption key.
+2. Run `/stop` and wait for confirmation. Stop the Python process with Ctrl+C and
+   restart with `python -m bot.main`, or use `docker compose stop` followed by
+   `docker compose up -d` for the container. Use the same DB path and key.
+3. Repeat `/profile`, `/history`, `/fav action:list`, `/scan` and `/recommend`.
+   Verify the stored data and exclusions remain and the queue starts empty.
+   A repeated scan of unchanged files should report zero changes.
+4. Check private responses from both accounts and record pass/fail/not run. The
+   Docker volume restart is a separate check from the local process restart.
 
-1. Save screenshots of ratings, exclusions, recommendation labels and queue.
-   Record the project revision, PC/runtime, library/tag setup and any errors;
-   never capture the token.
-2. Run `/stop` and wait for confirmation. Stop the process with Ctrl+C, or
-   `docker compose stop`; start it again with `python -m bot.main`, or
-   `docker compose up -d`.
-3. Join voice, check `/queue` and repeat previews. **Current expected result:**
-   empty queue and loss of profiles/ID mappings, ratings, skips and outcome
-   history. With no positive ratings, eligible recommendations fall back to
-   random again; jazz and the twice-skipped track are eligible again.
-   Individual random omissions do not prove that an exclusion survived.
-4. Record this as a known persistence gap, not a successful durability test.
-   There is no durable feedback backup to restore; rebuild the seed manually.
-
-**Future acceptance after #38:** verify stored profile/track identities, ratings,
-skip exclusions and history survive a restart and an agreed backup/restore
-procedure. Verify session end/start recovery according to the agreed contract;
-do not assume an old queue resumes. Separately verify SQLCipher rejects a copied
-database without the correct key and that keys never appear in logs or source.
-These are pending criteria, not current capabilities.
+Real-driver automated tests cover encrypted storage, wrong/missing keys and repository
+close/reopen. They do not replace this live restart procedure. Full start/end session
+recovery and durable crash retry are not part of this implementation.
 
 ## Evidence and limits
 

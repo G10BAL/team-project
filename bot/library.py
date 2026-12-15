@@ -22,7 +22,8 @@ def find_tracks() -> list[Path]:
         return []
     return sorted(
         (path for path in root.rglob("*")
-         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS),
+         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
+         and path.resolve().is_relative_to(root.resolve())),
         key=str,
     )
 

@@ -1,11 +1,11 @@
 # Per-guild queue and provider integration
 
-The December 8 demonstration uses local music and all four original recommendation
-models without a SQLite backend. Each guild has one `MusicPlayer`, one in-memory `MusicQueue`, its
-own random/recommendation provider and a command lock. A single async repository
-holds the catalogue, explicit ratings, skip counts and event history for the app.
-**All repository data and queue state are lost when the application restarts.** `library.py`, the entry point's test-guild deployment and
-dependency pins are preserved. Slash commands are still synced only to `DISCORD_GUILD_ID` by `main.py`.
+The December 15 MVP uses local music, four original recommendation models and a
+shared SQLCipher repository. Each guild has one `MusicPlayer`, one in-memory
+`MusicQueue`, its own provider and command lock. Catalogue data, ratings, skip
+counts and completed outcomes survive a normal restart with the same database/key;
+active queues and playback sessions do not. Commands are synced only to
+`DISCORD_GUILD_ID`.
 
 ## Commands and ownership
 
@@ -16,7 +16,7 @@ dependency pins are preserved. Slash commands are still synced only to `DISCORD_
 | `/search <query>` | List up to 10 available local matches without joining voice |
 | `/playrandom` | Start/re-enable independent local random playback |
 | `/playrecommended [algorithm]` | Start/re-enable the selected recommendation provider |
-| `/rate <score>` | Owner rates current track 1–5 in temporary storage |
+| `/rate <score>` | Owner rates current track 1–5 in encrypted persistent storage |
 | `/recommend [algorithm]` | Show up to 3 personal results, requested/actual algorithm and fallback explanation without changing the queue |
 | `/queue [page]` | Show sources, global positions, owner, counts and autoplay; 10 entries per page |
 | `/remove <position>` | Remove an upcoming entry using its current global position |
@@ -27,6 +27,10 @@ dependency pins are preserved. Slash commands are still synced only to `DISCORD_
 | `/leave` | Stop playback and disconnect |
 | `/nowplaying` | Show the current track |
 | `/audiostatus` | Show connection, frame count, queue and error diagnostics |
+| `/scan` | Refresh the persistent catalogue |
+| `/profile` | Private rating, skip and favourite counts |
+| `/history` | Private recent completed playback outcomes |
+| `/fav [action] [track]` | Add/remove/list personal favourites |
 
 Only the session owner in the bot's voice channel can change an active session.
 Other users can inspect it. Once the session ends, another user in that channel
@@ -145,7 +149,7 @@ Inject with `MusicPlayer(voice, text_channel, owner_id, provider=adapter)`.
 Return at most `limit` unique, non-excluded tracks; preserve the supplied exclusions.
 Use `track_id='rock/song.mp3'` for queue identity and an integer `database_id` only
 for storage identity. Map the Discord owner ID to an internal user ID inside the
-future adapter. Run blocking DB/model work off the asyncio loop, cooperate with
+repository. Run blocking DB/model work off the asyncio loop, cooperate with
 cancellation and keep requests bounded. Cancelling an await does not kill its
 underlying disk/model thread; obsolete results must have no playback side effects.
 `source` describes how a track entered playback, independently of `algorithm`.
@@ -184,26 +188,27 @@ polling is used. Each event has a fresh `event_id`, and the repository deduplica
 retries by that ID while counting distinct repetitions separately. Callback work
 is shielded during worker cancellation, and `/stop` drains in-flight feedback.
 Delivery failures/timeouts (five seconds) are logged without rewriting the playback
-status; a persistent backend will need its own durable retry policy. Natural
+status; durable retry remains unimplemented. Natural
 completion waits for feedback before continuing, so the next refill sees new skips.
-Full start/end persistence and crash recovery still require a future DB integration.
+Full start/end session persistence and crash recovery remain deferred.
 
 ## Verification and manual server test
 
 Local automated tests import the installed discord.py. Voice and command tests
 use fake voice/audio and mocked interactions; the FFmpeg smoke test encodes a
-temporary WAV into real Opus frames without a Discord connection. No test imports
-`bot.main`, reads `.env`, or uses the real token. The maintainer reported successful
+temporary WAV into real Opus frames without a Discord connection. Automated startup tests do not require a real Discord token. The maintainer reported successful
 manual Discord testing on 2026-12-07; individual checklist results were not recorded
 separately. Automated voice/HTTP tests remain distinct from that manual report.
 Final review added a disconnect-finalization regression: a completed audio callback
 cannot mark a track finished if voice disconnected before its outcome was recorded.
-That earlier build's manual report does not verify the new recommendation demo.
+On December 15 the maintainer reported 255 passing tests locally and in Docker,
+plus a single-account live command smoke test. The complete two-account model demo
+and live Compose restart remain pending.
 Current automated tests cover both the existing bot and the merged ML test suite. The startup sync
 regression compiles only the actual client/ping definitions from `main.py` (without
 executing its environment-loading code) and intercepts the HTTP bulk replacement.
 It checks that obsolete local guild definitions are absent from the sync payload,
-which contains the current 17 commands, while other guild definitions are preserved.
+which contains the current 21 commands, while other guild definitions are preserved.
 At startup, `setup_hook` clears local definitions for `DISCORD_GUILD_ID`, copies the
 current global definitions there and bulk-syncs that authoritative set. Obsolete
 remote guild commands are removed by this sync; only the configured guild is synced.
@@ -216,11 +221,11 @@ stops it. No configuration is overwritten.
 source .venv/bin/activate && \
 python -m pip check && \
 python -m compileall -q bot recommender tests && \
-python -m unittest discover -s tests -v && \
+RESONANCE_REQUIRE_SQLCIPHER=1 python -m unittest discover -s tests -v && \
 python -m bot.main
 ```
 
-1. In the configured test guild, check that all 17 slash commands appear. Run
+1. In the configured test guild, check that all 21 slash commands appear. Run
    `/ping`, join voice, `/playrandom`, and verify audible output with a real client.
 2. Run `/search` and select `/play` autocomplete results. Verify a fresh manual
    session plays only those requests. Duplicate titles must require a precise
@@ -253,7 +258,7 @@ python -m bot.main
 Automated guild separation tests do not imply global command deployment. Test
 multi-server voice behavior separately when multi-server registration is added.
 
-## Recommendation provider and temporary storage
+## Recommendation provider and persistent storage
 
 `RecommendationTrackProvider` in `bot/recommendation_provider.py` implements the
 unchanged TrackProvider method. It refreshes the real file catalogue, maps Discord
@@ -263,7 +268,8 @@ and fits/recommends using G10BAL's unmodified `PopularityRecommender`,
 `algorithm` is optional in `/recommend` and `/playrecommended`; Discord choices are
 Popularity (default), Content-Based, Collaborative Filtering and Hybrid.
 
-Catalogue titles remain file stems. Artist, genre and tags come only from real
+Manual search titles remain file stems; full scans store embedded titles when available.
+Artist, genre, album and tags come only from real
 embedded metadata read by Mutagen, with no inference from paths or fabricated
 values. Reads are off-loop, cached by file size/mtime and protected against
 overlapping late disk workers. Missing/corrupt tags supply no content evidence. Missing/unreadable tracks remain in the repository as unavailable
@@ -291,16 +297,15 @@ fallback reason; `/queue` shows requested and per-track actual labels. Model
 errors are reported as errors rather than disguised as cold start. A small/empty
 pool yields fewer/zero results. `/recommend` never adds/reorders/removes queue entries.
 
-Internal in-memory IDs are stable only during this process and are never copied
-into `Track.database_id` or `recommendation_list_id`. The temporary backend supplies
-no database IDs; a future persistent backend may explicitly supply a real
-`Track.database_id`, which the provider preserves without substituting a model ID.
+The persistent repository supplies stable integer database IDs and saves generated
+recommendation lists when possible. The in-memory test adapter has no durable IDs.
 
-### Async repository replacement contract
+### Async repository contract
 
 `register_music_commands(bot, repository=...)` accepts a shared `DataRepository`
-implementation. Omitting it creates one empty `InMemoryRepository` for this bot
-registration; each guild receives a separate provider using that same repository.
+implementation. Production `bot/main.py` supplies the encrypted repository via
+`create_repository()`; omitting it creates an in-memory adapter for tests.
+Each guild receives a separate provider sharing the repository.
 The storage protocol is in `bot/repository.py`:
 
 | Method | Required behavior for SQLite/SQLCipher |
@@ -311,6 +316,7 @@ The storage protocol is in `bot/repository.py`:
 | `revision()` | Monotonic version updated atomically with catalogue/feedback changes, so stale model results can be detected |
 | `save_rating(discord_user_id, track, score)` | Validate integer 1–5 and upsert the explicit score, preserving skip counts; do not generate default ratings |
 | `record_outcome(outcome)` | Idempotent transaction keyed by event_id; record every occurrence, count only skipped, preserve finished/stopped/error separately |
+| `save_recommendation_list(...)` | Persist requested/actual algorithm and ranked tracks |
 
 Catalogue entries carry `internal_id`, a Track, `is_available` and immutable
 `AudioMetadata(artist, genre, tags)` with optional strings. Omitted metadata preserves
@@ -320,16 +326,14 @@ carry internal `user_id`, internal `track_id`, nullable `score` and nonnegative
 block asyncio; use parameterized SQL, transactions and foreign keys with agreed
 migrations. Persist outcome UUIDs for idempotency, explicitly handle stopped/error
 statuses and interrupted sessions, and keep encryption keys outside repository data.
-The initial SQL/schema diagram are imported unchanged as baseline assets, with a
-disposable in-memory SQL validation test. No SQLite/SQLCipher application backend,
-database file or schema migration is implemented. Its existing status and algorithm
-CHECK constraints require an agreed migration before this runtime can persist its
-outcomes and requested/actual model identifiers.
+The initial schema and migrations 002/003 are applied by the SQLCipher repository.
+The original schema diagram remains a historical baseline. The production database
+uses `RESONANCE_DB_PATH` and `RESONANCE_DB_KEY`, without plaintext fallback.
 `InMemoryRepository.outcomes()` is a test/debug history accessor, not a polling API.
 
 ### Manual recommendation checks
 
-1. With no saved process feedback, `/recommend` should show up to three `random`
+1. With a fresh demo database and no feedback, `/recommend` should show up to three `random`
    results with a cold-start explanation. No playback/connection/queue changes occur.
 2. `/play` a known file A, `/rate 5`, `/stop`, `/recommend`: A should lead popularity
    ranking (when it is eligible), with an actual positive-rater explanation.
@@ -348,8 +352,8 @@ outcomes and requested/actual model identifiers.
    separately if command deployment is expanded beyond the configured test guild.
 7. Rename/remove a local file and verify fresh recommendations exclude it. Empty,
    one-file and fully filtered pools must show fewer/no results without fake data.
-8. Restart the application: ratings, skips and history reset, and cold-start random
-   selection returns until new positive ratings are collected.
+8. Restart the application with the same database and key: ratings, skips and
+   history should remain, while active queue state resets.
 
 9. Repeat `/recommend` with all four algorithm choices. Untagged files and sparse
    feedback should show explicit fallbacks rather than invented metadata. With

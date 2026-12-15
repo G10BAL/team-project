@@ -1,4 +1,6 @@
-"""Async data boundary and temporary app-wide storage; no persistence is provided."""
+"""Async data boundary (protocol) and the transient in-memory fallback.
+
+Durable storage lives in ``bot.sqlite_repository.SQLiteRepository``."""
 
 import asyncio
 from dataclasses import dataclass, field, replace
@@ -35,7 +37,9 @@ class RepositorySnapshot:
 
 
 class DataRepository(Protocol):
-    """SQLite adapters must implement atomic writes and consistent snapshots."""
+    """Adapters must implement atomic writes and consistent snapshots."""
+
+    persistent: bool
 
     async def sync_catalogue(self, tracks: Sequence[Track], *,
                              metadata: Mapping[str, AudioMetadata] | None = None) -> None: ...
@@ -44,10 +48,14 @@ class DataRepository(Protocol):
     async def revision(self) -> int: ...
     async def save_rating(self, discord_user_id: int, track: Track, score: int) -> None: ...
     async def record_outcome(self, outcome: "PlaybackOutcome") -> None: ...
+    async def save_recommendation_list(self, discord_user_id: int, requested_algorithm: str,
+                                       tracks: Sequence[Track]) -> int | None: ...
 
 
 class InMemoryRepository:
-    """One instance per application, using stable IDs until the process exits."""
+    """Transient fallback with stable IDs until the process exits; nothing is persisted."""
+
+    persistent = False
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
@@ -125,6 +133,10 @@ class InMemoryRepository:
                 previous = self._interactions.get(key, Interaction(*key))
                 self._interactions[key] = replace(previous, skip_count=previous.skip_count + 1)
             self._revision += 1
+
+    async def save_recommendation_list(self, discord_user_id: int, requested_algorithm: str,
+                                       tracks: Sequence[Track]) -> int | None:
+        return None  # transient lists have no durable identity
 
     async def outcomes(self) -> tuple["PlaybackOutcome", ...]:
         """Inspect the transient event history; the player never polls this method."""

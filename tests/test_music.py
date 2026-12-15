@@ -102,6 +102,7 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({cmd.name for cmd in self.bot.tree.get_commands()}, {
             "playrandom", "skip", "pause", "resume", "stop", "leave", "nowplaying",
             "audiostatus", "queue", "clearqueue", "play", "search", "remove", "rate", "recommend", "playrecommended",
+            "scan", "profile", "history", "fav",
         })
         self.assertTrue(self.bot.intents.voice_states)
 
@@ -592,7 +593,7 @@ class MusicCommandTests(unittest.IsolatedAsyncioTestCase):
             with patch("builtins.print"):
                 await namespace["ResonanceBot"].setup_hook(self.bot)
         sync.assert_awaited_once()
-        self.assertEqual(len(remote_names), 17)
+        self.assertEqual(len(remote_names), 21)
         self.assertNotIn("move", remote_names)
         self.assertEqual(remote_names, {command.name for command in self.bot.tree.get_commands()})
         self.assertIsNone(self.bot.tree.get_command("move", guild=guild))

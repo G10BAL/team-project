@@ -52,10 +52,12 @@ class RecommendationTrackProvider:
     async def _refresh_catalogue(self) -> None:
         def discover():
             root = music_directory()
-            tracks = [Track(path.relative_to(root).as_posix(), path, path.stem)
-                      for path in find_tracks() if readable_file(path)]
+            paths = [path for path in find_tracks() if readable_file(path)]
+            metadata = {path: self._metadata.read(path, full=True) for path in paths}
+            tracks = [Track(path.relative_to(root).as_posix(), path, metadata[path].title or path.stem)
+                      for path in paths]
             self._metadata.retain({track.path for track in tracks})
-            return tracks, {track.track_id: self._metadata.read(track.path) for track in tracks}
+            return tracks, {track.track_id: replace(metadata[track.path], title=None) for track in tracks}
 
         tracks, metadata = await asyncio.to_thread(discover)
         await self.repository.sync_catalogue(tracks, metadata=metadata)

@@ -1,6 +1,6 @@
 """Shared full catalogue scan, independent of Discord and recommender models."""
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from bot.audio_metadata import AudioMetadataReader
 from bot.library import find_tracks, music_directory
 from bot.local_search import readable_file
@@ -37,7 +37,7 @@ class CatalogueScanner:
                         continue
                     track = Track(path.relative_to(root).as_posix(), path, meta.title or path.stem)
                     tracks.append(track)
-                    metadata[track.track_id] = meta
+                    metadata[track.track_id] = replace(meta, title=None)
                 self.reader.retain({track.path for track in tracks})
                 return tracks, metadata
 

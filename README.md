@@ -7,6 +7,12 @@ Start with [setup](#local-setup-and-launch), then follow the
 [two-user live demo checklist](docs/demo.md). For offline model comparison, see
 [experiments and dataset instructions](experiments/README.md).
 
+## MVP — 15 December 2026
+
+The MVP integrates Discord playback, all four original recommendation models,
+SQLCipher persistence and the offline evaluation. See [verification](#verification-status)
+for the distinction between completed checks and remaining live acceptance tests.
+
 ## Working functionality
 
 - One independent player and queue per guild, controlled by the session owner.
@@ -16,10 +22,11 @@ Start with [setup](#local-setup-and-launch), then follow the
   Automatic selection excludes current, queued and session-removed track IDs.
 - Popularity, Content-Based, Collaborative Filtering and Hybrid recommendations
   using the unmodified [original implementations](recommender/).
-- Explicit ratings, skip feedback and outcome history through an async repository
-  interface. **All feedback, ID mappings and queue state are in memory and reset
-  on restart.** No users, ratings or metadata are fabricated at startup.
-- Real embedded artist, genre and tags read with Mutagen when available.
+- Persistent user/track IDs, ratings, skip feedback, completed playback outcomes,
+  favourites and recommendation lists in SQLCipher. Player/queue state remains in memory.
+- `/scan`, `/profile`, `/history` and `/fav` (private profile/history/favourite responses).
+- Full catalogue scans read real title, artist, album, genre, tags and duration with
+  Mutagen and calculate SHA-256 when possible. Missing metadata is not invented.
 - A non-root Docker image containing the bot, recommendation package, FFmpeg and
   Opus; Compose mounts music read-only at `/music`.
 
@@ -34,25 +41,22 @@ checks do not establish live multi-server command deployment.
   [002](database/migrations/002_runtime_persistence.sql) (real algorithm identifiers,
   `playback_events`, onboarding, availability, revision counter) and
   [003](database/migrations/003_catalogue_fields.sql) (album and SHA-256 file hash).
-  `SQLiteRepository` and `create_repository()` implement them, but the running bot
-  still uses `InMemoryRepository` until `bot/main.py` is switched (see Persistence).
-- [Original UML sources and rendered diagrams](docs/README.md), preserved as a
-  baseline. Their dated implementation descriptions precede this integration;
-  the team lead remains responsible for updating the diagrams.
-- [Compose configuration](compose.yaml), including `/app/data` storage. The running bot
-  does not write a database into that volume until it uses `create_repository()`.
+  `bot/main.py` opens the encrypted repository at startup, shares it across guilds,
+  and drains players before closing it on normal shutdown.
+- [Original UML sources and rendered diagrams](docs/README.md) are retained as
+  historical baseline diagrams, not an up-to-date MVP architecture specification.
+- [Compose configuration](compose.yaml) mounts a persistent `resonance-data` volume
+  at `/app/data`.
 
-## Planned work
+## Remaining work / limitations
 
-The SQLite/SQLCipher repository, migrations and key handling are implemented in PR #38
-and tested (see Persistence). Still pending: switching `bot/main.py` to
-`create_repository()` (rondekollen), agreeing the SQLCipher dependency for the Docker
-image with G10BAL, metadata extraction for the new catalogue fields, and the restart
-check below. Until then the bot does not persist anything.
-
-Live verification of the new recommendation choices, global command deployment,
-durable application data and UML updates are still pending. The
-existing user-reported live queue test is separate from automated integration tests.
+- Onboarding UI and its model preference integration, and dimension reduction are deferred.
+- Completed outcomes are recorded, not a full start/end session lifecycle; hard crashes
+  and failed feedback deliveries may lose an in-flight outcome. Durable retry is not implemented.
+- Manual search uses file stems/relative paths; tagged titles are stored by full catalogue scans.
+- Global command deployment, updated UML, CI and full two-account live verification remain open.
+- A Docker image test run passed; live Compose startup and restart on a persistent volume
+  still need confirmation. See the [demo checklist](docs/demo.md).
 
 ## Local setup and launch
 
@@ -71,7 +75,11 @@ python -m pip install -r requirements.txt
 ```
 
 Create `.env` from `.env.example` **only if it does not already exist**. Set
-`DISCORD_TOKEN` and numeric `DISCORD_GUILD_ID`; never commit the file or token.
+`DISCORD_TOKEN`, numeric `DISCORD_GUILD_ID` and a private `RESONANCE_DB_KEY`.
+For a new database, generate a strong random key (e.g. `openssl rand -hex 32`)
+locally and store it in `.env`; do not share it. Never regenerate the key for an
+existing database. Keep a secure backup of the key; never commit `.env`.
+Optional `RESONANCE_DB_PATH` overrides the repository-local `data/resonance.db`.
 Create a Discord application/bot in the Developer Portal, obtain its bot token,
 and install it into your test server with the `bot` and `applications.commands`
 scopes. Enable Developer Mode in Discord to copy the server ID. Allow View Channel,
@@ -90,7 +98,7 @@ Run checks and then launch manually with your test server configured:
 source .venv/bin/activate && \
 python -m pip check && \
 python -m compileall -q bot recommender tests && \
-python -m unittest discover -s tests -v && \
+RESONANCE_REQUIRE_SQLCIPHER=1 python -m unittest discover -s tests -v && \
 git diff --check && \
 python -m bot.main
 ```
@@ -135,26 +143,23 @@ Startup fails with an error and **never falls back to plain SQLite** when:
 The key is never logged or included in error messages. Keep it only in the local `.env`
 (ignored by Git) and back it up; a lost key cannot be recovered. A pre-existing plaintext
 database is refused, not converted. `SQLiteRepository(path)` without a key still exists for
-tests; production wiring in `bot/main.py` must use `create_repository()`.
+tests; production wiring in `bot/main.py` uses `create_repository()`.
 
-`sqlcipher3` is not in `requirements.txt` yet; the Docker dependency (wheel or system
-library) needs to be agreed with G10BAL. Tests against the real driver run when it is
-installed (`RESONANCE_REQUIRE_SQLCIPHER=1` turns a missing driver into a failure for CI).
+`sqlcipher3-binary==0.6.0` in `requirements.txt` supplies the `sqlcipher3` module
+for the verified Linux/Python 3.12 environment. The required-driver test flag is
+`RESONANCE_REQUIRE_SQLCIPHER=1`.
 
 ## Restart and backup limits
 
-The running bot uses `InMemoryRepository`, **not SQLite or SQLCipher**. A process
-restart loses user/track ID mappings, ratings, skip counts, outcome history and
-queues. `/stop` releases the session without restarting the process and keeps
-feedback in memory; use it between demo users and model changes.
-
-Before an intentional restart, use `/stop`, wait for its response, then stop the
-process (Ctrl+C or `docker compose stop`). This drains current feedback but does
-not save it to disk. Preserve your music and configuration securely; never publish
-the token. There is no supported feedback export/restore or durable database
-backup today, and the reserved Docker volume cannot restore this memory state.
-See the [restart check and future acceptance criteria](docs/demo.md#restart-check)
-before claiming persistence or encrypted storage.
+Ratings, catalogue IDs, completed outcomes, favourites and recommendation lists
+are stored in the encrypted database. A normal restart retains them when the same
+file and key are used; the active queue and playback session start empty.
+Before a planned restart, run `/stop` and wait for confirmation, then stop the
+process. To back up data, stop all writers and securely copy the database directory
+(or the Docker data volume), including any remaining SQLite sidecars; keep the
+key securely and separately. No automated backup/restore procedure is provided.
+Do not use `docker compose down -v` if the data must be retained. Verify persistence
+with the [restart checklist](docs/demo.md#restart-check).
 
 ## Commands
 
@@ -166,7 +171,11 @@ before claiming persistence or encrypted storage.
 | `/playrandom` | Start/re-enable independent local shuffle playback |
 | `/playrecommended [algorithm]` | Start/re-enable the selected recommendation model |
 | `/recommend [algorithm]` | Preview up to 3 results without changing the queue |
-| `/rate <score>` | Session owner rates the current track 1–5; temporary storage |
+| `/rate <score>` | Session owner rates the current track 1–5; persistent storage |
+| `/scan` | Refresh the persistent catalogue and report changes |
+| `/profile` | Private summary of your ratings, skips and favourites |
+| `/history` | Your latest 10 completed playback outcomes |
+| `/fav [action] [track]` | Add/remove a local track or list up to 10 of your favourites |
 | `/queue [page]` | Show sources, positions, owner, counts and algorithm labels |
 | `/remove <position>` | Remove only the selected upcoming occurrence |
 | `/clearqueue` | Clear upcoming tracks and disable autoplay |
@@ -236,12 +245,12 @@ python -m recommender.evaluate --dataset experiments/synthetic.csv --output expe
 
 See [experiments/README.md](experiments/README.md) for dataset format, split,
 metrics and limitations. This is an offline comparison, not a live Discord test
-or an export of the bot's temporary feedback.
+or an export of live bot feedback.
 
 ## Docker
 
 Requires Docker Engine and the Compose V2 plugin. Configure an existing `.env`
-from the example and create the music directory before starting. `MUSIC_DIRECTORY`
+from the example (including `RESONANCE_DB_KEY`) and create the music directory before starting. `MUSIC_DIRECTORY`
 is the host mount path (default `./music`); the container sees `/music`. The app
 user needs read/traverse permission on the mounted library. No host audio device
 or published port is required.
@@ -253,7 +262,9 @@ docker compose logs -f bot
 ```
 
 `docker compose stop` stops playback; `docker compose down` retains the named
-volume. Do not remove the data volume if future persistent data must be retained.
+volume. Do not remove the data volume if persistent data must be retained.
+For Docker, leave `RESONANCE_DB_PATH` unset in `.env` or use `/app/data/resonance.db`;
+never point it at a transient container directory.
 The image copies application code, so source/dependency changes require rebuilding.
 `.dockerignore` excludes environment files, local music, database data and caches.
 
@@ -262,11 +273,25 @@ without supplying a token:
 
 ```bash
 docker build -t resonance-integration:review . && \
-docker run --rm -v "$PWD/tests:/app/tests:ro" resonance-integration:review \
+docker run --rm -e RESONANCE_REQUIRE_SQLCIPHER=1 \
+  -v "$PWD/tests:/app/tests:ro" resonance-integration:review \
   python -m unittest discover -s tests -v
 ```
 
-Automated command/voice tests use fake Discord interactions and transport. Audio
-fixtures and FFmpeg/Opus encoding are real local checks; no test proves live voice
-delivery. The initial SQL test uses a disposable in-memory SQLite connection,
-not an application database backend.
+## Verification status
+
+Maintainer-reported checks on integration commit `04c64a4` (15 December 2026):
+
+| Check | Result |
+| --- | --- |
+| Local full test suite, real SQLCipher required | 255 passed, 11.515 s |
+| Docker image full test suite, real SQLCipher required | 255 passed, 15.260 s |
+| Live single-account Discord smoke test | Playback controls, catalogue scan/search, rating, profile, history, favourite add/list, Popularity, Hybrid autoplay and honest fallbacks observed |
+| Repository close/reopen and real encryption | Automated tests passed |
+| Live process restart and persistence | Not independently confirmed |
+| Live Compose startup/volume restart | Pending |
+| Two-account live model demo with actual content/CF/hybrid evidence | Pending |
+
+Automated command/voice tests use fake Discord interactions and transport. Real
+FFmpeg/Opus encoding and encrypted repository tests do not establish audible live
+voice delivery. Documentation-only updates do not alter the tested code.

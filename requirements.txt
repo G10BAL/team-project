@@ -3,3 +3,4 @@ davey==0.1.7
 python-dotenv>=1.0,<2.0
 scikit-learn>=1.5,<2
 mutagen>=1.47,<2
+sqlcipher3-binary==0.6.0
